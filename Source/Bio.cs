@@ -35,11 +35,9 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using ZarrNET;
@@ -2009,7 +2007,9 @@ namespace BioLib
             {
                 if (Plate != null || ZarrWellLevels.Count > 0)
                     return ImageType.well;
-                if (Resolutions.Count > 1 && Plate == null)
+                // A file-backed Zarr holds just a preview buffer. Even a single native
+                // resolution needs the tiled reader for its full extent and other planes.
+                if (Resolutions.Count > 1 || (levels?.Count > 0 && IsZarrSource))
                     return ImageType.pyramidal;
                 return ImageType.stack;
             }
@@ -2195,6 +2195,7 @@ namespace BioLib
             bi.series = b.series;
             bi.seriesCount = b.seriesCount;
             bi.frameInterval = b.frameInterval;
+            bi.cameraZarrMetadata = b.cameraZarrMetadata;
             bi.littleEndian = b.littleEndian;
             bi.isGroup = b.isGroup;
             bi.imageInfo = b.imageInfo;
@@ -2321,9 +2322,12 @@ namespace BioLib
         /// <exception cref="OpenSlideException"/>
         public double GetLevelDownsample(int level)
         {
-            int originalWidth = Resolutions[0].SizeX; // Width of the original level
-            int nextLevelWidth = Resolutions[level].SizeX; // Width of the next level (downsampled)
-            return (double)originalWidth / (double)nextLevelWidth;
+            var full = Resolutions[0];
+            var current = Resolutions[level];
+            // A narrow pyramid can reduce its height after the width reaches one pixel.
+            if (current.SizeX == full.SizeX && current.SizeY > 0 && current.SizeY < full.SizeY)
+                return (double)full.SizeY / current.SizeY;
+            return (double)full.SizeX / current.SizeX;
         }
         public double[] GetLevelDownsamples()
         {
@@ -2787,6 +2791,8 @@ namespace BioLib
             public bool hyperstack;
             public string mode;
             public string unit;
+            public string? zUnit;
+            public string timeUnit = "sec";
             public double finterval = 0;
             public double spacing = 0;
             public bool loop;
@@ -2882,10 +2888,14 @@ namespace BioLib
                             mode = sp[1];
                         if (sp[0] == "unit")
                             unit = sp[1];
+                        if (sp[0] == "zunit")
+                            zUnit = sp[1];
+                        if (sp[0] == "tunit")
+                            timeUnit = sp[1];
                         if (sp[0] == "finterval")
-                            finterval = double.Parse(sp[1], CultureInfo.InvariantCulture);
+                            double.TryParse(sp[1], NumberStyles.Float, CultureInfo.InvariantCulture, out finterval);
                         if (sp[0] == "spacing")
-                            spacing = double.Parse(sp[1], CultureInfo.InvariantCulture);
+                            double.TryParse(sp[1], NumberStyles.Float, CultureInfo.InvariantCulture, out spacing);
                         if (sp[0] == "loop")
                             loop = bool.Parse(sp[1]);
                         if (sp[0] == "min")
@@ -3024,11 +3034,7 @@ namespace BioLib
         {
             get
             {
-                if (Type == ImageType.pyramidal && (Resolutions.Count > 1))
-                    return true;
-                else if (Resolutions.Count > 1)
-                    return true;
-                return false;
+                return Type == ImageType.pyramidal || Resolutions.Count > 1;
             }
         }
         public string file;
@@ -3836,19 +3842,10 @@ namespace BioLib
         /// @return A PointD object.
         public PointD ToStageSpace(PointD p)
         {
-            PointD pp = new PointD();
             if (isPyramidal)
-            {
-                pp.X = ((p.X * Resolutions[Level].PhysicalSizeX) + Volume.Location.X);
-                pp.Y = ((p.Y * Resolutions[Level].PhysicalSizeY) + Volume.Location.Y);
-                return pp;
-            }
-            else
-            {
-                pp.X = ((p.X * PhysicalSizeX) + Volume.Location.X);
-                pp.Y = ((p.Y * PhysicalSizeY) + Volume.Location.Y);
-                return pp;
-            }
+                return ToStageSpace(p, Level);
+
+            return new PointD(p.X * PhysicalSizeX + Volume.Location.X, p.Y * PhysicalSizeY + Volume.Location.Y);
         }
         /// Convert a point in the image space to a point in the stage space
         /// 
@@ -3858,10 +3855,10 @@ namespace BioLib
         /// @return A PointD object.
         public PointD ToStageSpace(PointD p, int resolution)
         {
-            PointD pp = new PointD();
-            pp.X = ((p.X * Resolutions[resolution].PhysicalSizeX) + Volume.Location.X);
-            pp.Y = ((p.Y * Resolutions[resolution].PhysicalSizeY) + Volume.Location.Y);
-            return pp;
+            var level = Resolutions[resolution];
+            double stageX = IsZarrSource ? level.StageSizeX : Volume.Location.X;
+            double stageY = IsZarrSource ? level.StageSizeY : Volume.Location.Y;
+            return new PointD(p.X * level.PhysicalSizeX + stageX, p.Y * level.PhysicalSizeY + stageY);
         }
         /// > The function takes a point in the volume space and converts it to a point in the stage
         /// space
@@ -4916,7 +4913,7 @@ namespace BioLib
 
         }
 
-        static bool inf = false, inr = false, inw = false;
+        static bool inf = false, inw = false;
         private static readonly object initializationLock = new object();
 
         private static void EnsureBioFormatsInitialized()
@@ -4932,8 +4929,6 @@ namespace BioLib
                 Console.WriteLine("Initializing Bio-Formats.");
                 if (!inf)
                     InitFactory();
-                if (!inr)
-                    InitReader();
                 if (!inw)
                     InitWriter();
 
@@ -4948,15 +4943,7 @@ namespace BioLib
             factory = new ServiceFactory();
             service = (OMEXMLService)factory.getInstance(typeof(OMEXMLService));
             inf = true;
-            if (inf && inr && inw)
-                initialized = true;
-        }
-        /// > Initialize the OME-XML library
-        private static void InitReader()
-        {
-            reader = new ImageReader();
-            inr = true;
-            if (inf && inr && inw)
+            if (inw)
                 initialized = true;
         }
         /// > Initialize the OME-XML library
@@ -4964,14 +4951,35 @@ namespace BioLib
         {
             writer = new ImageWriter();
             inw = true;
-            if (inf && inr && inw)
+            if (inf)
                 initialized = true;
+        }
+
+        private static void ConfigureBioFormatsResolutions(ImageReader imageReader, string file)
+        {
+            string extension = Path.GetExtension(file);
+            if (extension.ToLowerInvariant() is (".tif" or ".tiff" or ".tf2" or ".tf8" or ".btf") &&
+                imageReader.getReader(file) is OMETiffReader)
+            {
+                // Keep TIFF SubIFDs as resolution levels of their parent OME image.
+                imageReader.setFlattenedResolutions(false);
+            }
+        }
+
+        private static double? ReadOmeLength(ome.units.quantity.Length length, bool isOmeTiff)
+        {
+            double? micrometers = length?.value(ome.units.UNITS.MICROMETER)?.doubleValue();
+            // Keep the native coordinate fallback for other Bio-Formats readers.
+            if (micrometers == null && !isOmeTiff)
+                micrometers = length?.value()?.doubleValue();
+            return micrometers is double value && double.IsFinite(value) ? value : null;
         }
 
         private static List<Resolution> GetResolutions(BioImage b)
         {
             ImageReader re = b.imRead;
             var meta = b.meta;
+            bool isOmeTiff = re.getReader() is OMETiffReader;
             List<Resolution> rss = new List<Resolution>();
             try
             {
@@ -5004,9 +5012,9 @@ namespace BioLib
                     res.SizeY = re.getSizeY();
                     res.PhysicalSizeX = (96 / 2.54) / 1000;
                     res.PhysicalSizeY = (96 / 2.54) / 1000;
-                    res.PhysicalSizeZ = b.frameInterval;
-                    // For macOS, keep the metadata reads conservative to avoid bus errors on some files.
-                    if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                    res.PhysicalSizeZ = 0;
+                    // Keep the conservative macOS path for other Bio-Formats readers.
+                    if (isOmeTiff || !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                     {
                         // OME metadata is indexed by image/series, not by the
                         // resolution level inside a series. Using resolutionIndex
@@ -5015,35 +5023,21 @@ namespace BioLib
                         int metadataIndex = seriesIndex;
                         try
                         {
-                            if (meta.getPixelsPhysicalSizeX(metadataIndex) != null)
-                            {
-                                res.PhysicalSizeX = meta.getPixelsPhysicalSizeX(metadataIndex).value().doubleValue();
-                            }
-                            if (meta.getPixelsPhysicalSizeY(metadataIndex) != null)
-                            {
-                                res.PhysicalSizeY = meta.getPixelsPhysicalSizeY(metadataIndex).value().doubleValue();
-                            }
-                            if (meta.getPixelsPhysicalSizeZ(metadataIndex) != null)
-                            {
-                                res.PhysicalSizeZ = meta.getPixelsPhysicalSizeZ(metadataIndex).value().doubleValue();
-                            }
+                            res.PhysicalSizeX = ReadOmeLength(meta.getPixelsPhysicalSizeX(metadataIndex), isOmeTiff) ?? res.PhysicalSizeX;
+                            res.PhysicalSizeY = ReadOmeLength(meta.getPixelsPhysicalSizeY(metadataIndex), isOmeTiff) ?? res.PhysicalSizeY;
+                            res.PhysicalSizeZ = ReadOmeLength(meta.getPixelsPhysicalSizeZ(metadataIndex), isOmeTiff) ?? res.PhysicalSizeZ;
                         }
                         catch (Exception e)
                         {
                             Console.WriteLine(e.Message);
                         }
-                        if (!b.isPyramidal)
+                        if (isOmeTiff || !b.isPyramidal)
                         {
                             try
                             {
-                                if (meta.getStageLabelX(metadataIndex) != null)
-                                    res.StageSizeX = meta.getStageLabelX(metadataIndex).value().doubleValue();
-                                if (meta.getStageLabelY(metadataIndex) != null)
-                                    res.StageSizeY = meta.getStageLabelY(metadataIndex).value().doubleValue();
-                                if (meta.getStageLabelZ(metadataIndex) != null)
-                                    res.StageSizeZ = meta.getStageLabelZ(metadataIndex).value().doubleValue();
-                                else
-                                    res.StageSizeZ = 0;
+                                res.StageSizeX = ReadOmeLength(meta.getStageLabelX(metadataIndex), isOmeTiff) ?? 0;
+                                res.StageSizeY = ReadOmeLength(meta.getStageLabelY(metadataIndex), isOmeTiff) ?? 0;
+                                res.StageSizeZ = ReadOmeLength(meta.getStageLabelZ(metadataIndex), isOmeTiff) ?? 0;
                             }
                             catch (Exception ex)
                             {
@@ -5051,14 +5045,6 @@ namespace BioLib
                                 res.StageSizeX = 0;
                                 res.StageSizeY = 0;
                             }
-                        }
-                        if (b.frameInterval == 0 && meta.getPixelsPhysicalSizeZ(metadataIndex) != null)
-                        {
-                            res.PhysicalSizeZ = meta.getPixelsPhysicalSizeZ(metadataIndex).value().doubleValue();
-                        }
-                        else
-                        {
-                            res.PhysicalSizeZ = b.frameInterval;
                         }
                     }
                     return res;
@@ -5081,8 +5067,8 @@ namespace BioLib
                     {
                         var cur = seriesResolutions[pyramidEnd];
                         var next = seriesResolutions[pyramidEnd + 1];
-                        if (cur.SizeX > next.SizeX &&
-                            cur.SizeY > next.SizeY &&
+                        if (cur.SizeX >= next.SizeX && cur.SizeY >= next.SizeY &&
+                            (cur.SizeX > next.SizeX || cur.SizeY > next.SizeY) &&
                             cur.PixelFormat == next.PixelFormat)
                         {
                             pyramidEnd++;
@@ -5093,9 +5079,8 @@ namespace BioLib
                         }
                     }
 
-                    // Bio-Formats exposes one physical-pixel size for the image.
-                    // Derive the coarser levels from their dimensions so every
-                    // level covers exactly the same physical field of view.
+                    // OME Pixels describes the base image. Older pyramids use dimension ratios
+                    // when individual levels have no recorded physical spacing.
                     Resolution baseResolution = seriesResolutions[0];
                     for (int r = 0; r <= pyramidEnd; r++)
                     {
@@ -5106,9 +5091,11 @@ namespace BioLib
                         double downsampleY = baseResolution.SizeY > 0 && levelResolution.SizeY > 0
                             ? (double)baseResolution.SizeY / levelResolution.SizeY
                             : 1.0;
-                        levelResolution.PhysicalSizeX = baseResolution.PhysicalSizeX * downsampleX;
-                        levelResolution.PhysicalSizeY = baseResolution.PhysicalSizeY * downsampleY;
-                        levelResolution.PhysicalSizeZ = baseResolution.PhysicalSizeZ;
+                        var calibration = b.CameraPyramidCalibration ?? b.mosaicFieldSource?.PyramidCalibration;
+                        var physicalSize = calibration?.ForLevel(r, levelResolution.SizeX, levelResolution.SizeY);
+                        levelResolution.PhysicalSizeX = physicalSize?.X ?? baseResolution.PhysicalSizeX * downsampleX;
+                        levelResolution.PhysicalSizeY = physicalSize?.Y ?? baseResolution.PhysicalSizeY * downsampleY;
+                        levelResolution.PhysicalSizeZ = physicalSize?.Z ?? baseResolution.PhysicalSizeZ;
                         levelResolution.StageSizeX = baseResolution.StageSizeX;
                         levelResolution.StageSizeY = baseResolution.StageSizeY;
                         levelResolution.StageSizeZ = baseResolution.StageSizeZ;
@@ -5338,21 +5325,17 @@ namespace BioLib
         /// @return An array of BioImage objects.
         public static BioImage[] OpenSeries(string file, bool tab)
         {
-            Tiff image = Tiff.Open(file, "r");
+            Tiff image = Tiff.Open(file, "r") ?? throw new IOException("Failed to open TIFF image.");
             int pages = image.NumberOfDirectories();
-            FieldValue[] f = image.GetField(TiffTag.IMAGEDESCRIPTION);
-            int sp = image.GetField(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
+            string? description = ReadTiffDescription(image);
+            int sp = image.GetFieldDefaulted(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
             ImageJDesc imDesc = new ImageJDesc();
             int count = 1;
-            if (f != null)
+            if (description?.StartsWith("ImageJ", StringComparison.Ordinal) == true)
             {
-                string desc = f[0].ToString();
-                if (desc.StartsWith("ImageJ"))
-                {
-                    imDesc.SetString(desc);
-                    if (imDesc.channels != 0)
-                        count = imDesc.channels;
-                }
+                imDesc.SetString(description);
+                if (imDesc.channels != 0)
+                    count = imDesc.channels;
             }
             int scount = (pages * sp) / count;
             BioImage[] bs = new BioImage[pages];
@@ -5391,22 +5374,23 @@ namespace BioLib
         {
             return await OpenFile(file, series, tab, addToImages, false, 0, 0, 800, 600);
         }
+        private static bool IsTiffPath(string path)
+        {
+            string extension = Path.GetExtension(path);
+            return extension.Equals(".tif", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string? ReadTiffDescription(Tiff? image) =>
+            image?.GetField(TiffTag.IMAGEDESCRIPTION) is { Length: > 0 } description ? description[0].ToString() : null;
+
         static bool IsTiffTiled(string imagePath)
         {
-            if (imagePath.EndsWith(".tif") || imagePath.EndsWith(".tiff"))
-            {
-                using (Tiff tiff = Tiff.Open(imagePath, "r"))
-                {
-                    if (tiff == null)
-                    {
-                        throw new Exception("Failed to open TIFF image.");
-                    }
-                    bool t = tiff.IsTiled();
-                    tiff.Close();
-                    return t;
-                }
-            }
-            else return false;
+            if (!IsTiffPath(imagePath))
+                return false;
+
+            using var tiff = Tiff.Open(imagePath, "r") ?? throw new IOException("Failed to open TIFF image.");
+            return tiff.IsTiled();
         }
         /// The function `InitDirectoryResolution` initializes the resolution properties of a `BioImage`
         /// object based on the resolution information stored in a TIFF image.
@@ -5420,75 +5404,93 @@ namespace BioLib
         static void InitDirectoryResolution(BioImage b, Tiff image, ImageJDesc jdesc = null)
         {
             Resolution res = new Resolution();
-            FieldValue[] rs = image.GetField(TiffTag.RESOLUTIONUNIT);
-            string unit = "NONE";
-            if (rs != null)
-                unit = rs[0].ToString();
-            if (jdesc != null)
-                res.PhysicalSizeZ = jdesc.finterval;
-            else
+            double densityX = image.GetField(TiffTag.XRESOLUTION)?[0].ToDouble() ?? 0;
+            double densityY = image.GetField(TiffTag.YRESOLUTION)?[0].ToDouble() ?? 0;
+            bool imageJMicrons = jdesc?.ImageJ != null &&
+                jdesc.unit?.Trim() is "micron" or "micrometer" or "µm" or "μm" or "um";
+            // TIFF defaults to inches. ImageJ can declare microns for otherwise unitless resolution tags.
+            bool hasDensity = IsValidDensity(densityX) || IsValidDensity(densityY);
+            ResUnit defaultUnit = imageJMicrons || !hasDensity ? ResUnit.NONE : ResUnit.INCH;
+            ResUnit unit = image.GetField(TiffTag.RESOLUTIONUNIT) is { Length: > 0 } resolutionUnit
+                ? (ResUnit)resolutionUnit[0].ToInt() : defaultUnit;
+            double micronsPerUnit = unit switch
+            {
+                ResUnit.CENTIMETER => 10_000,
+                ResUnit.INCH => 25_400,
+                ResUnit.NONE when imageJMicrons => 1,
+                _ => 0
+            };
+
+            res.PhysicalSizeZ = jdesc == null ? 2.54 / 96 : 0;
+            if (jdesc?.ImageJ != null)
+            {
+                string? zUnit = string.IsNullOrWhiteSpace(jdesc.zUnit) ? jdesc.unit : jdesc.zUnit;
+                double lengthScale = string.IsNullOrWhiteSpace(zUnit) ? micronsPerUnit :
+                    ZarrConversion.MicrometersPerSpatialUnit(zUnit) ?? 0;
+                double spacing = Math.Abs(jdesc.spacing) * lengthScale;
+                if (spacing is > 0 and < double.PositiveInfinity)
+                    res.PhysicalSizeZ = spacing;
+            }
+            if (micronsPerUnit > 0)
+            {
+                res.PhysicalSizeX = IsValidDensity(densityX) ? micronsPerUnit / densityX : 0;
+                res.PhysicalSizeY = IsValidDensity(densityY) ? micronsPerUnit / densityY : 0;
+            }
+            else if (unit == ResUnit.NONE && jdesc?.ImageJ == null)
+            {
+                res.PhysicalSizeX = 2.54 / 96;
+                res.PhysicalSizeY = 2.54 / 96;
                 res.PhysicalSizeZ = 2.54 / 96;
-            if (unit == "CENTIMETER")
-            {
-                if (image.GetField(TiffTag.XRESOLUTION) != null)
-                {
-                    double x = image.GetField(TiffTag.XRESOLUTION)[0].ToDouble();
-                    res.PhysicalSizeX = (1000 / x);
-                }
-                if (image.GetField(TiffTag.YRESOLUTION) != null)
-                {
-                    double y = image.GetField(TiffTag.YRESOLUTION)[0].ToDouble();
-                    res.PhysicalSizeY = (1000 / y);
-                }
-            }
-            else
-            if (unit == "INCH")
-            {
-                if (image.GetField(TiffTag.XRESOLUTION) != null)
-                {
-                    double x = image.GetField(TiffTag.XRESOLUTION)[0].ToDouble();
-                    res.PhysicalSizeX = (2.54 / x) / 2.54;
-                }
-                if (image.GetField(TiffTag.YRESOLUTION) != null)
-                {
-                    double y = image.GetField(TiffTag.YRESOLUTION)[0].ToDouble();
-                    res.PhysicalSizeY = (2.54 / y) / 2.54;
-                }
-            }
-            else
-            if (unit == "NONE")
-            {
-                if (jdesc != null && jdesc.ImageJ != null)
-                {
-                    if (jdesc.unit == "micron")
-                    {
-                        if (image.GetField(TiffTag.XRESOLUTION) != null)
-                        {
-                            double x = image.GetField(TiffTag.XRESOLUTION)[0].ToDouble();
-                            res.PhysicalSizeX = (2.54 / x) / 2.54;
-                        }
-                        if (image.GetField(TiffTag.YRESOLUTION) != null)
-                        {
-                            double y = image.GetField(TiffTag.YRESOLUTION)[0].ToDouble();
-                            res.PhysicalSizeY = (2.54 / y) / 2.54;
-                        }
-                    }
-                }
-                else
-                {
-                    res.PhysicalSizeX = 2.54 / 96;
-                    res.PhysicalSizeY = 2.54 / 96;
-                    res.PhysicalSizeZ = 2.54 / 96;
-                }
             }
             res.SizeX = image.GetField(TiffTag.IMAGEWIDTH)[0].ToInt();
             res.SizeY = image.GetField(TiffTag.IMAGELENGTH)[0].ToInt();
             int bitsPerPixel = image.GetField(TiffTag.BITSPERSAMPLE)[0].ToInt();
-            int RGBChannelCount = image.GetField(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
+            int RGBChannelCount = image.GetFieldDefaulted(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
             res.PixelFormat = GetPixelFormat(RGBChannelCount, bitsPerPixel);
             b.Resolutions.Add(res);
+
+            static bool IsValidDensity(double value) => value > 0 && double.IsFinite(value);
         }
         public OmeZarrReader zarrReader;
+        private CameraZarrMetadata cameraZarrMetadata;
+        private CameraFieldSource? mosaicFieldSource;
+        internal CameraTimeLapseRecovery? TimeLapseRecovery { get; set; }
+        internal CameraCaptureSettings CaptureSettings { get; set; }
+        internal DateTimeOffset? AcquisitionStartUtc { get; set; }
+        internal double? ZarrTimeIncrementSeconds { get; set; }
+        internal (double? X, double? Y, double? Z)? ZarrCameraPixelSizes { get; set; }
+        internal PyramidPixelCalibration? CameraPyramidCalibration { get; set; }
+        private (string Source, int MultiscaleIndex, int FirstReducedLevel, Resolution[] Levels)? zarrCameraExportPyramid;
+        private string? zarrTiffSource;
+        private const int OmeTiffTileSize = 256;
+
+        internal void SetZarrTiffDimensions(int slices, int channels, int timepoints)
+        {
+            sizeZ = slices;
+            sizeC = channels;
+            sizeT = timepoints;
+            var root = Resolutions[0];
+            Volume = new VolumeD(new Point3D(root.StageSizeX, root.StageSizeY, root.StageSizeZ),
+                new Point3D(root.SizeX * root.PhysicalSizeX, root.SizeY * root.PhysicalSizeY, sizeZ * root.PhysicalSizeZ));
+        }
+
+        internal void SetZarrTiffSource(string source)
+        {
+            zarrTiffSource = source;
+            file = source;
+            PyramidNativeLevelCount = Resolutions.Count;
+            if (isPyramidal)
+                SlideBase = new SlideBase(this, new SlideImage { BioImage = this }, enableCache: false);
+        }
+
+        internal void SetZarrCameraExportPyramid(string source, int multiscaleIndex, int firstReducedLevel, Resolution[] levels) =>
+            zarrCameraExportPyramid = (source, multiscaleIndex, firstReducedLevel, levels);
+
+        internal void SetZarrCameraField(CameraFieldSource? field, CameraZarrMetadata? camera)
+        {
+            mosaicFieldSource = field;
+            cameraZarrMetadata = camera;
+        }
         public MultiscaleNode multiscale;
         public MultiscaleNode imagef;
         public ResolutionLevelNode levelf;
@@ -5577,7 +5579,7 @@ namespace BioLib
             Status = "Opening Image";
             progFile = file;
             BioImage b = new BioImage(file);
-            if (tiled && file.EndsWith(".tif") && !file.EndsWith(".ome.tif"))
+            if (tiled)
             {
                 try
                 {
@@ -5598,30 +5600,26 @@ namespace BioLib
                 string f = dir + "//" + fn + ".csv";
                 b.Annotations = BioImage.ImportROIsCSV(f);
             }
-            if (file.EndsWith("tif") || file.EndsWith("tiff") || file.EndsWith("TIF") || file.EndsWith("TIFF"))
+            if (IsTiffPath(file))
             {
-                Tiff image = Tiff.Open(file, "r");
+                using var image = Tiff.Open(file, "r") ?? throw new IOException("Failed to open TIFF image.");
                 b.tifRead = image;
                 int SizeX = image.GetField(TiffTag.IMAGEWIDTH)[0].ToInt();
                 int SizeY = image.GetField(TiffTag.IMAGELENGTH)[0].ToInt();
                 b.littleEndian = image.IsBigEndian();
-                int RGBChannelCount = image.GetField(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
-                string desc = "";
-
-                FieldValue[] f = image.GetField(TiffTag.IMAGEDESCRIPTION);
-                desc = f[0].ToString();
+                int RGBChannelCount = image.GetFieldDefaulted(TiffTag.SAMPLESPERPIXEL)[0].ToInt();
+                string? description = ReadTiffDescription(image);
                 ImageJDesc imDesc = null;
                 b.sizeC = 1;
                 b.sizeT = 1;
                 b.sizeZ = 1;
                 bool imagej = false;
-                if (f != null && !tile)
+                if (description != null && !tile)
                 {
                     imDesc = new ImageJDesc();
-                    desc = f[0].ToString();
-                    if (desc.StartsWith("ImageJ"))
+                    if (description.StartsWith("ImageJ", StringComparison.Ordinal))
                     {
-                        imDesc.SetString(desc);
+                        imDesc.SetString(description);
                         if (imDesc.channels != 0)
                             b.sizeC = imDesc.channels;
                         else
@@ -5634,14 +5632,10 @@ namespace BioLib
                             b.sizeT = imDesc.frames;
                         else
                             b.sizeT = 1;
-                        if (imDesc.finterval != 0)
-                            b.frameInterval = imDesc.finterval;
-                        else
-                            b.frameInterval = 1;
-                        if (imDesc.spacing != 0)
-                            b.imageInfo.PhysicalSizeZ = imDesc.spacing;
-                        else
-                            b.imageInfo.PhysicalSizeZ = 1;
+                        double seconds = imDesc.finterval * ZarrConversion.SecondsPerTimeUnit(imDesc.timeUnit);
+                        if (seconds is > 0 and < double.PositiveInfinity)
+                            b.frameInterval = seconds;
+
                         imagej = true;
                     }
                 }
@@ -5681,7 +5675,7 @@ namespace BioLib
                     stride = SizeX * 4;
                 }
 
-                string[] sts = desc.Split('\n');
+                string[] sts = description?.Split('\n') ?? [];
                 int index = 0;
                 for (int i = 0; i < sts.Length; i++)
                 {
@@ -5748,9 +5742,10 @@ namespace BioLib
                     tileSizeY = 1080;
                 }
 
-                //If this is a tiff file not made by Bio we init channels based on RGBChannels.
+                // TIFFs without BioLib channel metadata use the imported channel count.
                 if (b.Channels.Count == 0)
-                    b.Channels.Add(new Channel(0, b.bitsPerPixel, RGBChannelCount));
+                    for (int channel = 0; channel < b.SizeC; channel++)
+                        b.Channels.Add(new Channel(channel, b.bitsPerPixel, RGBChannelCount));
 
                 //Lets check to see the channels are correctly defined in this file
                 for (int ch = 0; ch < b.Channels.Count; ch++)
@@ -5768,6 +5763,8 @@ namespace BioLib
                 int str = image.ScanlineSize();
                 bool inter = true;
                 InitDirectoryResolution(b, image, imDesc);
+                if (imagej)
+                    b.imageInfo.PhysicalSizeZ = b.Resolutions[0].PhysicalSizeZ;
                 if (tiled)
                 {
                     Console.WriteLine("Opening tiles.");
@@ -5805,8 +5802,11 @@ namespace BioLib
                         try { inf.Stats = Statistics.FromBytes(inf); } catch { }
                     }
                 }
-                image.Close();
-                b.UpdateCoords();
+                // ImageJ writes channels fastest. BioLib's older TIFFs include their own image metadata and mapping.
+                if (imagej && !sts.Any(line => line.StartsWith("-ImageInfo", StringComparison.Ordinal)))
+                    b.UpdateCoords(b.SizeZ, b.SizeC, b.SizeT, Order.CZT);
+                else
+                    b.UpdateCoords();
             }
             else
             {
@@ -6096,14 +6096,34 @@ namespace BioLib
                 // Determine datatype and logical channel layout from the highest
                 // resolution level.
                 //
-                // RGB Zarrs are stored as 3 channels in the array, but the viewer
-                // should treat them as one logical RGB image, matching TIFF RGB.
+                // BioImager records whether the C axis contains monochrome channels
+                // or sets of RGB samples. Keep the legacy inference for other stores.
                 // -----------------------------------------------------------------
 
                 var firstLevel = b.levels[0];
                 string dtype = firstLevel.DataType;
                 int channelCount = GetAxisSize(firstLevel, "c", 1);
-                bool isRgbZarr = channelCount == 3;
+                if (b.zarrReader.RootNodeType == OmeAttributesParser.OmeNodeType.MultiscaleImage)
+                {
+                    b.ZarrTimeIncrementSeconds = ZarrConversion.ReadTimeIncrementSeconds(firstLevel);
+                    b.frameInterval = b.ZarrTimeIncrementSeconds ?? 0;
+                    b.AcquisitionStartUtc = CameraAcquisitionTime.ReadZarr(b.zarrReader.RawAttributes);
+                    b.cameraZarrMetadata = CameraZarrMetadata.Read(b.zarrReader.RawAttributes, channelCount);
+                    b.CaptureSettings = CameraCaptureSettings.ReadZarr(b.zarrReader.RawAttributes);
+                    b.TimeLapseRecovery = CameraTimeLapseRecovery.ReadZarr(b.zarrReader.RawAttributes, GetAxisSize(firstLevel, "t", 1));
+                    b.mosaicFieldSource = CameraFieldSource.ReadZarr(b.zarrReader.RawAttributes);
+                    if (b.cameraZarrMetadata != null || b.CaptureSettings != default || b.TimeLapseRecovery != null || b.mosaicFieldSource != null)
+                    {
+                        b.ZarrCameraPixelSizes = ZarrConversion.CalibratedPixelSizes(firstLevel);
+                        var calibration = ZarrConversion.ReadPyramidCalibration(b.levels.Skip(1));
+                        if (b.mosaicFieldSource is { } field)
+                            b.mosaicFieldSource = field.WithCalibration(b.ZarrCameraPixelSizes.Value) with { PyramidCalibration = calibration };
+                        else
+                            b.CameraPyramidCalibration = calibration;
+                    }
+                }
+                int samplesPerChannel = b.cameraZarrMetadata?.SamplesPerChannel ?? (channelCount == 3 ? 3 : 1);
+                bool isRgbZarr = samplesPerChannel == 3;
                 int bitsPerChannel = dtype switch
                 {
                     "uint8" => 8,
@@ -6128,28 +6148,7 @@ namespace BioLib
                     var level = b.levels[i];
                     int width = GetAxisSize(level, "x");
                     int height = GetAxisSize(level, "y");
-                    double physicalSizeX = 1.0;
-                    double physicalSizeY = 1.0;
-                    double physicalSizeZ = 1.0;
-                    double stageSizeX = 0.0;
-                    double stageSizeY = 0.0;
-                    double stageSizeZ = 0.0;
-
-                    var levelTransforms = await TryReadZarrLevelTransformsAsync(url, b.levels.Count).ConfigureAwait(false);
-                    if (i < levelTransforms.Length)
-                    {
-                        physicalSizeX = levelTransforms[i].ScaleX;
-                        physicalSizeY = levelTransforms[i].ScaleY;
-                        physicalSizeZ = levelTransforms[i].ScaleZ;
-                        stageSizeX = levelTransforms[i].StageX;
-                        stageSizeY = levelTransforms[i].StageY;
-                        stageSizeZ = levelTransforms[i].StageZ;
-                    }
-
-                    b.Resolutions.Add(new Resolution(
-                        width, height, pixelFormat,
-                        physicalSizeX, physicalSizeY, physicalSizeZ,
-                        stageSizeX, stageSizeY, stageSizeZ));
+                    b.Resolutions.Add(ZarrConversion.CreateResolution(level, width, height, pixelFormat));
                 }
 
                 // Remote Zarr images must use the tiled slide viewer whenever they
@@ -6164,7 +6163,7 @@ namespace BioLib
                 // -----------------------------------------------------------------
 
                 b.sizeZ = GetAxisSize(firstLevel, "z", 1);
-                b.sizeC = isRgbZarr ? 1 : channelCount;
+                b.sizeC = channelCount / samplesPerChannel;
                 b.sizeT = GetAxisSize(firstLevel, "t", 1);
 
                 // -----------------------------------------------------------------
@@ -6240,51 +6239,13 @@ namespace BioLib
                 int xAxisIndex = Array.FindIndex(axes, a => a.Name.Equals("x", StringComparison.OrdinalIgnoreCase));
                 int yAxisIndex = Array.FindIndex(axes, a => a.Name.Equals("y", StringComparison.OrdinalIgnoreCase));
 
+                var tileCoordinate = new ZCT(clampedZ, clampedC, clampedT);
                 byte[] tileBytes;
                 if (isRgbZarr)
                 {
-                    var red = await firstLevel.ReadTileAsync((int)start[xAxisIndex],
-                                                             (int)start[yAxisIndex],
-                                                             actualTileW, actualTileH, z: clampedZ, c: 0, t: clampedT).ConfigureAwait(false);
-                    var green = await firstLevel.ReadTileAsync((int)start[xAxisIndex],
-                                                               (int)start[yAxisIndex],
-                                                               actualTileW, actualTileH, z: clampedZ, c: 1, t: clampedT).ConfigureAwait(false);
-                    var blue = await firstLevel.ReadTileAsync((int)start[xAxisIndex],
-                                                              (int)start[yAxisIndex],
-                                                              actualTileW, actualTileH, z: clampedZ, c: 2, t: clampedT).ConfigureAwait(false);
-
-                    if (bitsPerChannel == 8)
-                    {
-                        int pixelCount = actualTileW * actualTileH;
-                        tileBytes = new byte[pixelCount * 3];
-                        int copyCount = Math.Min(pixelCount,
-                            Math.Min(red?.Data?.Length ?? 0, Math.Min(green?.Data?.Length ?? 0, blue?.Data?.Length ?? 0)));
-                        for (int i = 0; i < copyCount; i++)
-                        {
-                            int d = i * 3;
-                            tileBytes[d + 0] = blue.Data[i];
-                            tileBytes[d + 1] = green.Data[i];
-                            tileBytes[d + 2] = red.Data[i];
-                        }
-                    }
-                    else
-                    {
-                        int pixelCount = actualTileW * actualTileH;
-                        tileBytes = new byte[pixelCount * 6];
-                        int copyCount = Math.Min(pixelCount,
-                            Math.Min(red?.Data?.Length ?? 0, Math.Min(green?.Data?.Length ?? 0, blue?.Data?.Length ?? 0)) / 2);
-                        for (int i = 0; i < copyCount; i++)
-                        {
-                            int d = i * 6;
-                            int s = i * 2;
-                            tileBytes[d + 0] = blue.Data[s + 0];
-                            tileBytes[d + 1] = blue.Data[s + 1];
-                            tileBytes[d + 2] = green.Data[s + 0];
-                            tileBytes[d + 3] = green.Data[s + 1];
-                            tileBytes[d + 4] = red.Data[s + 0];
-                            tileBytes[d + 5] = red.Data[s + 1];
-                        }
-                    }
+                    tileBytes = await ReadZarrRgbTileAsync(firstLevel,
+                        (int)start[xAxisIndex], (int)start[yAxisIndex], actualTileW, actualTileH,
+                        tileCoordinate, bitsPerChannel / 8).ConfigureAwait(false);
                 }
                 else
                 {
@@ -6296,16 +6257,19 @@ namespace BioLib
 
                 Progress = 85;
 
-                var bm = CreateAForgeBitmap(
+                using var bm = CreateAForgeBitmap(
                     actualTileW,
                     actualTileH,
                     pixelFormat,
                     tileBytes,
-                    coord,
+                    tileCoordinate,
                     BitConverter.IsLittleEndian,
                     true);
 
-                b.Buffers.Add(bm.GetImageRGBA());
+                Bitmap preview = bm.GetImageRGBA();
+                preview.Coordinate = tileCoordinate;
+                preview.Plane = b.cameraZarrMetadata?.GetPlane(tileCoordinate);
+                b.Buffers.Add(preview);
 
                 // -----------------------------------------------------------------
                 // Slide image support for pyramidal datasets
@@ -6341,14 +6305,15 @@ namespace BioLib
                 // Channels
                 // -----------------------------------------------------------------
 
-                b.Channels.Add(pixelFormat switch
+                int metadataChannelCount = b.cameraZarrMetadata?.ChannelNames.Length ?? 1;
+                for (int c = 0; c < metadataChannelCount; c++)
                 {
-                    PixelFormat.Format8bppIndexed    => new Channel(0, 8, 1),
-                    PixelFormat.Format16bppGrayScale => new Channel(0, 16, 1),
-                    PixelFormat.Format24bppRgb       => new Channel(0, bitsPerChannel, 3),
-                    PixelFormat.Format48bppRgb       => new Channel(0, bitsPerChannel, 3),
-                    _ => throw new NotSupportedException()
-                });
+                    var channel = new Channel(c, bitsPerChannel, samplesPerChannel);
+                    string name = b.cameraZarrMetadata?.ChannelNames[c];
+                    if (!string.IsNullOrWhiteSpace(name))
+                        channel.Name = name;
+                    b.Channels.Add(channel);
+                }
 
                 // -----------------------------------------------------------------
                 // Coordinate bookkeeping
@@ -6356,7 +6321,7 @@ namespace BioLib
 
                 b.StackOrder = Order.ZCT;
                 b.UpdateCoords(b.sizeZ, b.sizeC, b.sizeT, Order.ZCT);
-                b.Coordinate = coord;
+                b.Coordinate = tileCoordinate;
 
                 AutoThreshold(b, false);
 
@@ -6426,171 +6391,6 @@ namespace BioLib
             return fallback;
         }
 
-        private static async Task<(double ScaleX, double ScaleY, double ScaleZ, double StageX, double StageY, double StageZ)[]> TryReadZarrLevelTransformsAsync(string source, int levelCount)
-        {
-            var transformsByLevel = Enumerable.Repeat((1.0, 1.0, 1.0, 0.0, 0.0, 0.0), Math.Max(0, levelCount)).ToArray();
-
-            try
-            {
-                string? json = await ReadZarrMetadataJsonAsync(source).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(json))
-                    return transformsByLevel;
-
-                using var doc = JsonDocument.Parse(json);
-                if (!TryGetRootMultiscales(doc.RootElement, out var multiscales))
-                    return transformsByLevel;
-
-                if (multiscales.ValueKind != JsonValueKind.Array || multiscales.GetArrayLength() == 0)
-                    return transformsByLevel;
-
-                var multiscale = multiscales[0];
-                if (!multiscale.TryGetProperty("datasets", out var datasets) || datasets.ValueKind != JsonValueKind.Array)
-                    return transformsByLevel;
-
-                int count = Math.Min(levelCount, datasets.GetArrayLength());
-                for (int i = 0; i < count; i++)
-                {
-                    var dataset = datasets[i];
-                    if (!dataset.TryGetProperty("coordinateTransformations", out var transforms) ||
-                        transforms.ValueKind != JsonValueKind.Array ||
-                        transforms.GetArrayLength() == 0)
-                    {
-                        continue;
-                    }
-
-                    double scaleX = 1.0;
-                    double scaleY = 1.0;
-                    double scaleZ = 1.0;
-                    double stageX = 0.0;
-                    double stageY = 0.0;
-                    double stageZ = 0.0;
-
-                    foreach (var transform in transforms.EnumerateArray())
-                    {
-                        if (transform.TryGetProperty("scale", out var scale) &&
-                            scale.ValueKind == JsonValueKind.Array &&
-                            scale.GetArrayLength() > 0)
-                        {
-                            scaleX = ReadScaleComponent(scale, scale.GetArrayLength() - 1);
-                            scaleY = ReadScaleComponent(scale, Math.Max(0, scale.GetArrayLength() - 2));
-                            scaleZ = scale.GetArrayLength() >= 3
-                                ? ReadScaleComponent(scale, scale.GetArrayLength() - 3)
-                                : 1.0;
-                        }
-
-                        if (transform.TryGetProperty("translation", out var translation) &&
-                            translation.ValueKind == JsonValueKind.Array &&
-                            translation.GetArrayLength() > 0)
-                        {
-                            stageX = ReadTransformComponent(translation, translation.GetArrayLength() - 1, 0.0);
-                            stageY = ReadTransformComponent(translation, Math.Max(0, translation.GetArrayLength() - 2), 0.0);
-                            stageZ = translation.GetArrayLength() >= 3
-                                ? ReadTransformComponent(translation, translation.GetArrayLength() - 3, 0.0)
-                                : 0.0;
-                        }
-                    }
-
-                    if (scaleX > 0 && scaleY > 0)
-                        transformsByLevel[i] = (scaleX, scaleY, scaleZ > 0 ? scaleZ : 1.0, stageX, stageY, stageZ);
-                }
-            }
-            catch
-            {
-            }
-
-            return transformsByLevel;
-        }
-
-        private static async Task<string?> ReadZarrMetadataJsonAsync(string source)
-        {
-            try
-            {
-                string httpSource = source;
-                if (source.StartsWith("s3://", StringComparison.OrdinalIgnoreCase))
-                {
-                    httpSource = "https://uk1s3.embassy.ebi.ac.uk/" + source.Substring("s3://".Length).TrimStart('/');
-                }
-
-                if (httpSource.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                    httpSource.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                {
-                    using var http = new HttpClient();
-                    string root = httpSource.TrimEnd('/');
-                    try
-                    {
-                        return await http.GetStringAsync(root + "/zarr.json").ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        return await http.GetStringAsync(root + "/.zattrs").ConfigureAwait(false);
-                    }
-                }
-
-                string metadataPath = source;
-                if (Directory.Exists(source))
-                {
-                    metadataPath = Path.Combine(source, "zarr.json");
-                }
-                else if (File.Exists(source) && source.EndsWith(".zarr", StringComparison.OrdinalIgnoreCase))
-                {
-                    metadataPath = Path.Combine(source, "zarr.json");
-                }
-
-                if (File.Exists(metadataPath))
-                    return await File.ReadAllTextAsync(metadataPath).ConfigureAwait(false);
-
-                string zattrsPath = Directory.Exists(source)
-                    ? Path.Combine(source, ".zattrs")
-                    : Path.Combine(source, ".zattrs");
-                if (File.Exists(zattrsPath))
-                    return await File.ReadAllTextAsync(zattrsPath).ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-
-            return null;
-        }
-
-        private static bool TryGetRootMultiscales(JsonElement root, out JsonElement multiscales)
-        {
-            multiscales = default;
-
-            if (root.TryGetProperty("attributes", out var attributes) &&
-                attributes.TryGetProperty("ome", out var ome) &&
-                ome.TryGetProperty("multiscales", out multiscales))
-            {
-                return true;
-            }
-
-            if (root.TryGetProperty("multiscales", out multiscales))
-                return true;
-
-            return false;
-        }
-
-        private static double ReadScaleComponent(JsonElement scaleArray, int index)
-        {
-            if (index < 0 || index >= scaleArray.GetArrayLength())
-                return 1.0;
-
-            if (scaleArray[index].ValueKind == JsonValueKind.Number && scaleArray[index].TryGetDouble(out double value) && value > 0)
-                return value;
-
-            return 1.0;
-        }
-
-        private static double ReadTransformComponent(JsonElement transformArray, int index, double fallback)
-        {
-            if (index < 0 || index >= transformArray.GetArrayLength())
-                return fallback;
-
-            if (transformArray[index].ValueKind == JsonValueKind.Number && transformArray[index].TryGetDouble(out double value))
-                return value;
-
-            return fallback;
-        }
-
         private static bool AxisMatches(string actualName, string expectedName)
         {
             if (actualName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
@@ -6601,6 +6401,38 @@ namespace BioLib
             return expectedName.Equals("c", StringComparison.OrdinalIgnoreCase) &&
                    actualName.Equals("channel", StringComparison.OrdinalIgnoreCase);
         }
+        private static async Task<byte[]> ReadZarrRgbTileAsync(ResolutionLevelNode level,
+            int x, int y, int width, int height, ZCT coordinate, int sampleBytes, bool requireComplete = false,
+            CancellationToken cancellationToken = default)
+        {
+            int firstSample = coordinate.C * 3;
+            var red = await level.ReadTileAsync(x, y, width, height,
+                z: coordinate.Z, c: firstSample, t: coordinate.T, ct: cancellationToken).ConfigureAwait(false);
+            var green = await level.ReadTileAsync(x, y, width, height,
+                z: coordinate.Z, c: firstSample + 1, t: coordinate.T, ct: cancellationToken).ConfigureAwait(false);
+            var blue = await level.ReadTileAsync(x, y, width, height,
+                z: coordinate.Z, c: firstSample + 2, t: coordinate.T, ct: cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int pixelCount = width * height;
+            byte[] pixels = new byte[pixelCount * 3 * sampleBytes];
+            int copyCount = Math.Min(pixelCount,
+                Math.Min(red?.Data?.Length ?? 0, Math.Min(green?.Data?.Length ?? 0, blue?.Data?.Length ?? 0)) / sampleBytes);
+            int expectedSampleBytes = pixelCount * sampleBytes;
+            if (requireComplete && (red?.Data?.Length != expectedSampleBytes ||
+                green?.Data?.Length != expectedSampleBytes || blue?.Data?.Length != expectedSampleBytes))
+                throw new InvalidDataException("A packed RGB Zarr tile did not contain every sample.");
+            for (int pixel = 0; pixel < copyCount; pixel++)
+            {
+                int source = pixel * sampleBytes;
+                int destination = source * 3;
+                blue.Data.AsSpan(source, sampleBytes).CopyTo(pixels.AsSpan(destination, sampleBytes));
+                green.Data.AsSpan(source, sampleBytes).CopyTo(pixels.AsSpan(destination + sampleBytes, sampleBytes));
+                red.Data.AsSpan(source, sampleBytes).CopyTo(pixels.AsSpan(destination + 2 * sampleBytes, sampleBytes));
+            }
+            return pixels;
+        }
+
         static AForge.Bitmap CreateAForgeBitmap(
         int width,
         int height,
@@ -6666,21 +6498,15 @@ namespace BioLib
         /// @return A boolean value.
         public static bool isOME(string file)
         {
-            if (file.EndsWith("ome.tif") || file.EndsWith("ome.tiff"))
+            if (file.EndsWith(".ome.tif", StringComparison.OrdinalIgnoreCase) ||
+                file.EndsWith(".ome.tiff", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
-            if (file.EndsWith(".tif") || file.EndsWith(".TIF") || file.EndsWith("tiff") || file.EndsWith("TIFF"))
+            if (IsTiffPath(file))
             {
-                Tiff image = Tiff.Open(file, "r");
-                string desc = "";
-                FieldValue[] f = image.GetField(TiffTag.IMAGEDESCRIPTION);
-                desc = f[0].ToString();
-                image.Close();
-                if (desc.Contains("OME-XML"))
-                    return true;
-                else
-                    return false;
+                using var image = Tiff.Open(file, "r");
+                return ReadTiffDescription(image)?.Contains("OME-XML", StringComparison.Ordinal) == true;
             }
             if ((file.EndsWith("png") || file.EndsWith("PNG") || file.EndsWith("jpg") || file.EndsWith("JPG") ||
                 file.EndsWith("jpeg") || file.EndsWith("JPEG") || file.EndsWith("bmp") || file.EndsWith("BMP")))
@@ -6698,17 +6524,7 @@ namespace BioLib
         {
             if (!isOME(file))
                 return false;
-            ImageReader reader = new ImageReader();
-            var meta = (IMetadata)((OMEXMLService)new ServiceFactory().getInstance(typeof(OMEXMLService))).createOMEXMLMetadata();
-            reader.setMetadataStore((MetadataStore)meta);
-            file = file.Replace("\\", "/");
-            reader.setId(file);
-            bool ser = false;
-            if (reader.getSeriesCount() > 1)
-                ser = true;
-            reader.close();
-            reader = null;
-            return ser;
+            return GetSeriesCount(file) > 1;
         }
         public static void SaveOME(string file, string ID)
         {
@@ -6742,15 +6558,59 @@ namespace BioLib
         /// @param files an array of file paths to the images to be saved
         /// @param f the file name to save to
         /// @param planes if true, the planes will be saved as well.
-        public static void SaveOMESeries(BioImage[] files, string f, bool planes)
+        public static void SaveOMESeries(BioImage[] files, string f, bool planes) =>
+            SaveOMESeries(files, f, planes, CancellationToken.None);
+
+        /// <summary>Writes an OME image and discards staged output if cancellation wins before publication.</summary>
+        public static void SaveOMESeries(BioImage[] files, string f, bool planes, CancellationToken cancellationToken)
         {
-            if (File.Exists(f))
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureBioFormatsInitialized();
+            cancellationToken.ThrowIfCancellationRequested();
+            var cameraResolutions = files.Select(image => image.GetCameraExportResolutions()).ToArray();
+            double totalPixelBytes = 0;
+            for (int series = 0; series < files.Length; series++)
+            {
+                var image = files[series];
+                var levels = cameraResolutions[series];
+                if (levels.Length == 0)
+                {
+                    totalPixelBytes += image.Buffers.Sum(buffer => (double)buffer.Bytes.LongLength);
+                    continue;
+                }
+
+                double bytesPerPixelAcrossPlanes = (double)image.SizeT * image.SizeZ * image.SizeC *
+                    GetBytesPerPixel(levels[0].PixelFormat);
+                foreach (var level in levels)
+                    totalPixelBytes += bytesPerPixelAcrossPlanes * level.SizeX * level.SizeY;
+            }
+
+            double writtenPixelBytes = 0;
+            void ReportWrittenPixels(long bytes)
+            {
+                if (totalPixelBytes <= 0)
+                    return;
+
+                writtenPixelBytes += bytes;
+                // Keep the last percent for finalizing and publishing the file.
+                Volatile.Write(ref Progress, (float)(99 * Math.Min(1, writtenPixelBytes / totalPixelBytes)));
+            }
+
+            bool includesCameraExport = cameraResolutions.Any(levels => levels.Length > 0);
+            bool includesPyramid = cameraResolutions.Any(levels => levels.Length > 1);
+            var acquisitionStarts = files.Select(image => image.AcquisitionStartUtc).ToArray();
+            bool writeAcquisitionTimes = acquisitionStarts.Any(start => start.HasValue) &&
+                (includesCameraExport || new loci.formats.@out.OMETiffWriter().isThisType(f));
+            bool tiffOutput = includesCameraExport || new loci.formats.@out.TiffWriter().isThisType(f);
+            bool stageOutput = tiffOutput || writeAcquisitionTimes || cancellationToken.CanBeCanceled;
+            if (!stageOutput && File.Exists(f))
                 File.Delete(f);
-            // helper to ensure strictly positive physical lengths
-            double SafePositive(double v) => (v > 0.0 && !double.IsNaN(v)) ? v : 1.0;
+            // The generic writer defaults missing physical lengths to one micron.
+            double SafePositive(double v) => v > 0 && double.IsFinite(v) ? v : 1;
 
             // Create a single metadata store for all series
             loci.formats.meta.IMetadata omexml = service.createOMEXMLMetadata();
+            Volatile.Write(ref Progress, 0);
             Status = "Saving OME Image Metadata.";
 
             // Create one Instrument + one LightSource (must exist and have IDs)
@@ -6761,17 +6621,40 @@ namespace BioLib
             omexml.setLightEmittingDiodeModel("ModelName", 0, 0); // Fixed: use 0 instead of undefined 'serie'
 
             // Build metadata for each series
+            int mapAnnotationIndex = 0;
+            int nextRoiIndex = 0;
+            var usedRoiIds = new HashSet<string>(StringComparer.Ordinal);
+            var usedShapeIds = new HashSet<string>(StringComparer.Ordinal);
+
+            static string UniqueAnnotationId(string? requested, string fallback, HashSet<string> used)
+            {
+                if (!string.IsNullOrWhiteSpace(requested) && used.Add(requested))
+                    return requested;
+
+                string id = fallback;
+                for (int suffix = 1; !used.Add(id); suffix++)
+                    id = $"{fallback}:{suffix}";
+                return id;
+            }
             for (int serie = 0; serie < files.Length; serie++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 BioImage b = files[serie];
 
                 // Required Image / Pixels IDs
                 omexml.setImageID($"Image:{serie}", serie);
                 omexml.setPixelsID($"Pixels:{serie}", serie);
 
-                PixelFormat saveFormat =
+                var sourceField = b.mosaicFieldSource;
+                int annotationReference = 0;
+                bool cameraExport = cameraResolutions[serie].Length != 0;
+                var cameraResolution = cameraExport ? cameraResolutions[serie][0] : default;
+                PixelFormat saveFormat = cameraExport ? cameraResolution.PixelFormat :
                     b.Buffers.Count > 0 ? b.Buffers[0].PixelFormat :
                     (b.Resolutions.Count > 0 ? b.Resolutions[Math.Clamp(b.Level, 0, b.Resolutions.Count - 1)].PixelFormat : PixelFormat.Format8bppIndexed);
+                if (cameraExport && saveFormat is not (PixelFormat.Format8bppIndexed or PixelFormat.Format16bppGrayScale
+                    or PixelFormat.Format24bppRgb or PixelFormat.Format48bppRgb))
+                    throw new NotSupportedException($"Cannot save camera pixel format {saveFormat} as OME-TIFF.");
                 bool packedRgb =
                     saveFormat == PixelFormat.Format24bppRgb ||
                     saveFormat == PixelFormat.Format48bppRgb ||
@@ -6780,6 +6663,7 @@ namespace BioLib
                     saveFormat == PixelFormat.Format32bppRgb ||
                     saveFormat == PixelFormat.Format64bppArgb ||
                     saveFormat == PixelFormat.Format64bppPArgb;
+                int samples = cameraExport && packedRgb ? 3 : 1;
                 int bytesPerPixel = GetBytesPerPixel(saveFormat);
                 bool sixteenBit = bytesPerPixel == 2 || bytesPerPixel == 6 || bytesPerPixel == 8;
 
@@ -6791,32 +6675,59 @@ namespace BioLib
                     serie);
 
                 // Sizes (must be PositiveInteger)
-                omexml.setPixelsSizeX(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(b.SizeX)), serie);
-                omexml.setPixelsSizeY(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(b.SizeY)), serie);
+                omexml.setPixelsSizeX(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(cameraExport ? cameraResolution.SizeX : b.SizeX)), serie);
+                omexml.setPixelsSizeY(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(cameraExport ? cameraResolution.SizeY : b.SizeY)), serie);
                 omexml.setPixelsSizeZ(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(b.SizeZ)), serie);
                 omexml.setPixelsSizeT(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(b.SizeT)), serie);
-                omexml.setPixelsSizeC(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(b.SizeC)), serie);
+                omexml.setPixelsSizeC(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(checked(b.SizeC * samples))), serie);
+                double nominalSeconds = b.ZarrTimeIncrementSeconds ?? b.frameInterval;
+                if (b.meta?.getPixelsTimeIncrement(b.series) is { } increment)
+                    omexml.setPixelsTimeIncrement(increment, serie);
+                else if (nominalSeconds is > 0 and < double.PositiveInfinity)
+                    omexml.setPixelsTimeIncrement(new ome.units.quantity.Time(java.lang.Double.valueOf(nominalSeconds), ome.units.UNITS.SECOND), serie);
                 // Endianness
                 omexml.setPixelsBigEndian(java.lang.Boolean.valueOf(!BitConverter.IsLittleEndian), serie);
 
-                // Physical sizes (must be > 0)
-                omexml.setPixelsPhysicalSizeX(new ome.units.quantity.Length(java.lang.Double.valueOf(SafePositive(b.PhysicalSizeX)), ome.units.UNITS.MICROMETER), serie);
-                omexml.setPixelsPhysicalSizeY(new ome.units.quantity.Length(java.lang.Double.valueOf(SafePositive(b.PhysicalSizeY)), ome.units.UNITS.MICROMETER), serie);
-                double psz = (b.PhysicalSizeZ == 0.0 ? 1.0 : b.PhysicalSizeZ);
-                omexml.setPixelsPhysicalSizeZ(new ome.units.quantity.Length(java.lang.Double.valueOf(SafePositive(psz)), ome.units.UNITS.MICROMETER), serie);
+                if (!cameraExport)
+                {
+                    omexml.setPixelsPhysicalSizeX(MicronLength(SafePositive(b.PhysicalSizeX)), serie);
+                    omexml.setPixelsPhysicalSizeY(MicronLength(SafePositive(b.PhysicalSizeY)), serie);
+                    omexml.setPixelsPhysicalSizeZ(MicronLength(SafePositive(b.PhysicalSizeZ)), serie);
+                    omexml.setStageLabelName($"StageLabel:{serie}", serie);
+                    omexml.setStageLabelX(MicronLength(b.Volume.Location.X), serie);
+                    omexml.setStageLabelY(MicronLength(b.Volume.Location.Y), serie);
+                    omexml.setStageLabelZ(MicronLength(b.Volume.Location.Z), serie);
+                }
+                else
+                {
+                    if (sourceField != null)
+                    {
+                        sourceField.WriteOme(omexml, serie, mapAnnotationIndex++, cameraResolutions[serie]);
+                        annotationReference++;
+                    }
+                    if (b.CameraPyramidCalibration?.WriteOme(omexml, serie, mapAnnotationIndex, annotationReference,
+                        cameraResolutions[serie]) == true)
+                    {
+                        mapAnnotationIndex++;
+                        annotationReference++;
+                    }
+                    var pixelSizes = sourceField?.PixelSizeMicrometers ?? b.GetCameraPixelSizes(cameraResolution);
+                    b.WriteCameraMeasurements(omexml, serie, pixelSizes, planes, cancellationToken);
+                }
 
-                // Stage label / positions
-                omexml.setStageLabelName($"StageLabel:{serie}", serie);
-                omexml.setStageLabelX(new ome.units.quantity.Length(java.lang.Double.valueOf(b.Volume.Location.X), ome.units.UNITS.MICROMETER), serie);
-                omexml.setStageLabelY(new ome.units.quantity.Length(java.lang.Double.valueOf(b.Volume.Location.Y), ome.units.UNITS.MICROMETER), serie);
-                omexml.setStageLabelZ(new ome.units.quantity.Length(java.lang.Double.valueOf(b.Volume.Location.Z), ome.units.UNITS.MICROMETER), serie);
+                if (b.TimeLapseRecovery is { } recovery && recovery.Recovered == b.SizeT)
+                    recovery.WriteOme(omexml, serie, mapAnnotationIndex++, annotationReference++);
+                b.CaptureSettings.WriteOme(omexml, serie, ref mapAnnotationIndex, ref annotationReference);
+
+                if (cameraExport && b.AcquisitionStartUtc == null && b.meta?.getImageAcquisitionDate(b.series) is { } date)
+                    omexml.setImageAcquisitionDate(date, serie);
 
                 // Ensure Image references the Instrument - MOVED INSIDE LOOP
                 omexml.setImageInstrumentRef(instrumentID, serie);
 
                 // Build channel list (split RGB-packed channel into three if needed)
                 List<Channel> chs = new List<Channel>();
-                if (b.Channels.Count == 1 && b.Channels[0].range.Length == 3)
+                if (!cameraExport && b.Channels.Count == 1 && b.Channels[0].range.Length == 3)
                 {
                     for (int cind = 0; cind < 3; cind++)
                     {
@@ -6840,8 +6751,7 @@ namespace BioLib
                     omexml.setChannelID(channelId, serie, c); // Fixed: swapped parameters - should be (id, imageIndex, channelIndex)
 
                     // Samples per pixel must reflect the serialized channel layout, not stale copied metadata.
-                    int spp = 1;
-                    omexml.setChannelSamplesPerPixel(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(spp)), serie, c);
+                    omexml.setChannelSamplesPerPixel(new ome.xml.model.primitives.PositiveInteger(java.lang.Integer.valueOf(samples)), serie, c);
 
                     omexml.setChannelName(ch.Name ?? channelId, serie, c);
 
@@ -6869,283 +6779,358 @@ namespace BioLib
                     string lightSourceSettingsID = $"LightSourceSettings:{c}:{serie}";
                     omexml.setChannelLightSourceSettingsID(lightSourceSettingsID, serie, c);
                 }
-                int i = 0;
-                int shapeIndex = 0; // Single unified counter for all shapes
-                ROI[] d = SortByType(b.Annotations.ToArray());
-
-                foreach (ROI an in d)
+                var annotationGroups = new Dictionary<string, (int Index, int NextShape)>(StringComparer.Ordinal);
+                int imageRoiRef = 0;
+                foreach (ROI an in SortByType(b.Annotations.ToArray()))
                 {
-                    string roiId = an.roiID == "" ? "ROI:" + i.ToString() + ":" + serie : an.roiID;
-                    omexml.setROIID(roiId, i);
-                    omexml.setImageROIRef(roiId, serie, i);
-                    if (an.roiName != "")
-                        omexml.setROIName(an.roiName, i);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (an == null || an.type is not (ROI.Type.Point or ROI.Type.Polygon or ROI.Type.Polyline or
+                        ROI.Type.Freeform or ROI.Type.Rectangle or ROI.Type.Line or ROI.Type.Ellipse or ROI.Type.Label or ROI.Type.Mask) ||
+                        (an.type == ROI.Type.Line && an.GetPointCount() != 2) ||
+                        (an.type == ROI.Type.Mask && an.roiMask == null))
+                        continue;
+
+                    byte[] maskBytes = [];
+                    int cropWidth = 0, cropHeight = 0, startX = 0, startY = 0;
+                    if (an.type == ROI.Type.Mask)
+                    {
+                        Resolution root = b.Resolutions[0];
+                        maskBytes = an.roiMask.GetBytesCropped(root.SizeX, root.SizeY, out cropWidth, out cropHeight, out startX, out startY);
+                        if (maskBytes == null || maskBytes.Length == 0 || (long)cropWidth * cropHeight != maskBytes.Length)
+                            continue;
+                        maskBytes = PackOmeMask(maskBytes);
+                    }
+
+                    int roiIndex, shapeIndex;
+                    bool hasGroup = !string.IsNullOrEmpty(an.roiID);
+                    if (hasGroup && annotationGroups.TryGetValue(an.roiID, out var group))
+                    {
+                        roiIndex = group.Index;
+                        shapeIndex = group.NextShape;
+                    }
                     else
-                        omexml.setROIName("ROI:" + i.ToString() + ":" + serie, i);
+                    {
+                        roiIndex = nextRoiIndex++;
+                        shapeIndex = 0;
+                        string roiId = UniqueAnnotationId(an.roiID, $"ROI:{roiIndex}", usedRoiIds);
+                        omexml.setROIID(roiId, roiIndex);
+                        omexml.setImageROIRef(roiId, serie, imageRoiRef++);
+                        omexml.setROIName(string.IsNullOrEmpty(an.roiName) ? roiId : an.roiName, roiIndex);
+                    }
+                    if (hasGroup)
+                        annotationGroups[an.roiID] = (roiIndex, shapeIndex + 1);
+
+                    string shapeId = UniqueAnnotationId(an.id, $"Shape:{roiIndex}:{shapeIndex}", usedShapeIds);
                     if (an.type == ROI.Type.Point)
                     {
-                        if (an.id != "")
-                            omexml.setPointID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setPointID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setPointX(java.lang.Double.valueOf(b.ToImageSpaceX(an.X)), shapeIndex, serie);
-                        omexml.setPointY(java.lang.Double.valueOf(b.ToImageSpaceY(an.Y)), shapeIndex, serie);
-                        omexml.setPointTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setPointTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setPointTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        PointD anchor = an.GetPointCount() == 1 ? an.GetPoint(0) : new PointD(an.X, an.Y);
+                        PointD pixel = b.GetAnnotationGrid().ToPixel(anchor);
+                        omexml.setPointID(shapeId, roiIndex, shapeIndex);
+                        omexml.setPointX(java.lang.Double.valueOf(pixel.X), roiIndex, shapeIndex);
+                        omexml.setPointY(java.lang.Double.valueOf(pixel.Y), roiIndex, shapeIndex);
+                        omexml.setPointTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setPointTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setPointTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setPointText(an.Text, shapeIndex, serie);
+                            omexml.setPointText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setPointText(i.ToString(), shapeIndex, serie);
+                            omexml.setPointText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setPointFontSize(fl, shapeIndex, serie);
+                        omexml.setPointFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setPointStrokeColor(col, shapeIndex, serie);
+                        omexml.setPointStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setPointStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setPointStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setPointFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setPointFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Polygon || an.type == ROI.Type.Freeform)
                     {
-                        if (an.id != "")
-                            omexml.setPolygonID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setPolygonID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setPolygonPoints(an.PointsToString(b), shapeIndex, serie);
-                        omexml.setPolygonTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setPolygonTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setPolygonTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        omexml.setPolygonID(shapeId, roiIndex, shapeIndex);
+                        omexml.setPolygonPoints(b.FormatAnnotationPixelPoints(an), roiIndex, shapeIndex);
+                        omexml.setPolygonTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setPolygonTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setPolygonTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setPolygonText(an.Text, shapeIndex, serie);
+                            omexml.setPolygonText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setPolygonText(shapeIndex.ToString(), shapeIndex, serie);
+                            omexml.setPolygonText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setPolygonFontSize(fl, shapeIndex, serie);
+                        omexml.setPolygonFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setPolygonStrokeColor(col, shapeIndex, serie);
+                        omexml.setPolygonStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setPolygonStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setPolygonStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setPolygonFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setPolygonFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Polyline)
                     {
-                        if (an.id != "")
-                            omexml.setPolylineID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setPolylineID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setPolylinePoints(an.PointsToString(b), shapeIndex, serie);
-                        omexml.setPolylineTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setPolylineTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setPolylineTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        omexml.setPolylineID(shapeId, roiIndex, shapeIndex);
+                        omexml.setPolylinePoints(b.FormatAnnotationPixelPoints(an), roiIndex, shapeIndex);
+                        omexml.setPolylineTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setPolylineTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setPolylineTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setPolylineText(an.Text, shapeIndex, serie);
+                            omexml.setPolylineText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setPolylineText(i.ToString(), shapeIndex, serie);
+                            omexml.setPolylineText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setPolylineFontSize(fl, shapeIndex, serie);
+                        omexml.setPolylineFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setPolylineStrokeColor(col, shapeIndex, serie);
+                        omexml.setPolylineStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setPolylineStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setPolylineStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setPolylineFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setPolylineFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Rectangle)
                     {
-                        if (an.id != "")
-                            omexml.setRectangleID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setRectangleID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setRectangleWidth(java.lang.Double.valueOf(b.ToImageSizeX(an.W)), shapeIndex, serie);
-                        omexml.setRectangleHeight(java.lang.Double.valueOf(b.ToImageSizeY(an.H)), shapeIndex, serie);
-                        omexml.setRectangleX(java.lang.Double.valueOf(b.ToImageSpaceX(an.BoundingBox.X)), shapeIndex, serie);
-                        omexml.setRectangleY(java.lang.Double.valueOf(b.ToImageSpaceY(an.BoundingBox.Y)), shapeIndex, serie);
-                        omexml.setRectangleTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setRectangleTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setRectangleTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        RectangleD pixels = b.GetAnnotationGrid().ToPixel(an.BoundingBox);
+                        omexml.setRectangleID(shapeId, roiIndex, shapeIndex);
+                        omexml.setRectangleWidth(java.lang.Double.valueOf(pixels.W), roiIndex, shapeIndex);
+                        omexml.setRectangleHeight(java.lang.Double.valueOf(pixels.H), roiIndex, shapeIndex);
+                        omexml.setRectangleX(java.lang.Double.valueOf(pixels.X), roiIndex, shapeIndex);
+                        omexml.setRectangleY(java.lang.Double.valueOf(pixels.Y), roiIndex, shapeIndex);
+                        omexml.setRectangleTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setRectangleTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setRectangleTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setRectangleText(an.Text, shapeIndex, serie);
+                            omexml.setRectangleText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setRectangleText(shapeIndex.ToString(), shapeIndex, serie);
+                            omexml.setRectangleText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setRectangleFontSize(fl, shapeIndex, serie);
+                        omexml.setRectangleFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setRectangleStrokeColor(col, shapeIndex, serie);
+                        omexml.setRectangleStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setRectangleStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setRectangleStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setRectangleFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setRectangleFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Line)
                     {
-                        if (an.id != "")
-                            omexml.setLineID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setLineID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setLineX1(java.lang.Double.valueOf(b.ToImageSpaceX(an.GetPoint(0).X)), shapeIndex, serie);
-                        omexml.setLineY1(java.lang.Double.valueOf(b.ToImageSpaceY(an.GetPoint(0).Y)), shapeIndex, serie);
-                        omexml.setLineX2(java.lang.Double.valueOf(b.ToImageSpaceX(an.GetPoint(1).X)), shapeIndex, serie);
-                        omexml.setLineY2(java.lang.Double.valueOf(b.ToImageSpaceY(an.GetPoint(1).Y)), shapeIndex, serie);
-                        omexml.setLineTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setLineTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setLineTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        omexml.setLineID(shapeId, roiIndex, shapeIndex);
+                        PointD start = b.GetAnnotationGrid().ToPixel(an.GetPoint(0));
+                        PointD end = b.GetAnnotationGrid().ToPixel(an.GetPoint(1));
+                        omexml.setLineX1(java.lang.Double.valueOf(start.X), roiIndex, shapeIndex);
+                        omexml.setLineY1(java.lang.Double.valueOf(start.Y), roiIndex, shapeIndex);
+                        omexml.setLineX2(java.lang.Double.valueOf(end.X), roiIndex, shapeIndex);
+                        omexml.setLineY2(java.lang.Double.valueOf(end.Y), roiIndex, shapeIndex);
+                        omexml.setLineTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setLineTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setLineTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setLineText(an.Text, shapeIndex, serie);
+                            omexml.setLineText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setLineText(shapeIndex.ToString(), shapeIndex, serie);
+                            omexml.setLineText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setLineFontSize(fl, shapeIndex, serie);
+                        omexml.setLineFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setLineStrokeColor(col, shapeIndex, serie);
+                        omexml.setLineStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setLineStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setLineStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setLineFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setLineFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Ellipse)
                     {
-
-                        //We need to change System.Drawing.Rectangle to ellipse radius;
-                        double w = (double)an.W / 2;
-                        double h = (double)an.H / 2;
-                        if (an.id != "")
-                            omexml.setEllipseID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setEllipseID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setEllipseRadiusX(java.lang.Double.valueOf(b.ToImageSizeX(w)), shapeIndex, serie);
-                        omexml.setEllipseRadiusY(java.lang.Double.valueOf(b.ToImageSizeY(h)), shapeIndex, serie);
-
-                        double x = an.Points[0].X + w;
-                        double y = an.Points[0].Y + h;
-                        omexml.setEllipseX(java.lang.Double.valueOf(b.ToImageSpaceX(x)), shapeIndex, serie);
-                        omexml.setEllipseY(java.lang.Double.valueOf(b.ToImageSpaceY(y)), shapeIndex, serie);
-                        omexml.setEllipseTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setEllipseTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setEllipseTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        RectangleD pixels = b.GetAnnotationGrid().ToPixel(an.BoundingBox);
+                        double radiusX = pixels.W / 2;
+                        double radiusY = pixels.H / 2;
+                        omexml.setEllipseID(shapeId, roiIndex, shapeIndex);
+                        omexml.setEllipseRadiusX(java.lang.Double.valueOf(radiusX), roiIndex, shapeIndex);
+                        omexml.setEllipseRadiusY(java.lang.Double.valueOf(radiusY), roiIndex, shapeIndex);
+                        omexml.setEllipseX(java.lang.Double.valueOf(pixels.X + radiusX), roiIndex, shapeIndex);
+                        omexml.setEllipseY(java.lang.Double.valueOf(pixels.Y + radiusY), roiIndex, shapeIndex);
+                        omexml.setEllipseTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setEllipseTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setEllipseTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setEllipseText(an.Text, shapeIndex, serie);
+                            omexml.setEllipseText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setEllipseText(i.ToString(), shapeIndex, serie);
+                            omexml.setEllipseText(shapeIndex.ToString(), roiIndex, shapeIndex);
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setEllipseFontSize(fl, shapeIndex, serie);
+                        omexml.setEllipseFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setEllipseStrokeColor(col, shapeIndex, serie);
+                        omexml.setEllipseStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setEllipseStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setEllipseStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setEllipseFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setEllipseFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
                     if (an.type == ROI.Type.Label)
                     {
-                        if (an.id != "")
-                            omexml.setLabelID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setLabelID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setLabelX(java.lang.Double.valueOf(b.ToImageSpaceX(an.BoundingBox.X)), shapeIndex, serie);
-                        omexml.setLabelY(java.lang.Double.valueOf(b.ToImageSpaceY(an.BoundingBox.Y)), shapeIndex, serie);
-                        omexml.setLabelTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setLabelTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setLabelTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
+                        PointD anchor = an.GetPointCount() == 1 ? an.Point : new PointD(an.X, an.Y);
+                        PointD pixel = b.GetAnnotationGrid().ToPixel(anchor);
+                        omexml.setLabelID(shapeId, roiIndex, shapeIndex);
+                        omexml.setLabelX(java.lang.Double.valueOf(pixel.X), roiIndex, shapeIndex);
+                        omexml.setLabelY(java.lang.Double.valueOf(pixel.Y), roiIndex, shapeIndex);
+                        omexml.setLabelTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setLabelTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setLabelTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setLabelText(an.Text, shapeIndex, serie);
+                            omexml.setLabelText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setLabelText(shapeIndex.ToString(), shapeIndex, serie);
-                        ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setLabelFontSize(fl, shapeIndex, serie);
+                            omexml.setLabelText(shapeIndex.ToString(), roiIndex, shapeIndex);
+                        // OME Shape.FontSize is a non-negative integer.
+                        double fontSize = Math.Round(an.fontSize, MidpointRounding.AwayFromZero);
+                        if (fontSize is >= 0 and <= int.MaxValue)
+                        {
+                            var length = new ome.units.quantity.Length(java.lang.Double.valueOf(fontSize), ome.units.UNITS.PIXEL);
+                            omexml.setLabelFontSize(length, roiIndex, shapeIndex);
+                        }
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setLabelStrokeColor(col, shapeIndex, serie);
+                        omexml.setLabelStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setLabelStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setLabelStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setLabelFillColor(colf, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setLabelFillColor(colf, roiIndex, shapeIndex);
                     }
                     else
-                    if (an.type == ROI.Type.Mask || an.roiMask != null)
+                    if (an.type == ROI.Type.Mask)
                     {
-                        double physX = an.roiMask.PhysicalSizeX > 0 ? an.roiMask.PhysicalSizeX : (b.PhysicalSizeX > 0 ? b.PhysicalSizeX : 1.0);
-                        double physY = an.roiMask.PhysicalSizeY > 0 ? an.roiMask.PhysicalSizeY : (b.PhysicalSizeY > 0 ? b.PhysicalSizeY : 1.0);
-                        byte[] bts = an.roiMask.GetBytesCropped(b.SizeX, b.SizeY, out int cropWidth, out int cropHeight, out int startX, out int startY);
-                        if (bts == null || bts.Length == 0)
-                            continue;
+                        var grid = b.GetPhysicalAnnotationGrid();
+                        double physX = an.roiMask.PhysicalSizeX is > 0 and < double.PositiveInfinity ? an.roiMask.PhysicalSizeX : grid.X;
+                        double physY = an.roiMask.PhysicalSizeY is > 0 and < double.PositiveInfinity ? an.roiMask.PhysicalSizeY : grid.Y;
+                        var pixel = grid.ToPixel(new PointD((an.roiMask.X + startX) * physX, (an.roiMask.Y + startY) * physY));
+                        double scaleX = physX / grid.X;
+                        double scaleY = physY / grid.Y;
 
-                        double maskX = an.X + (startX * physX);
-                        double maskY = an.Y + (startY * physY);
-
-                        if (an.id != "")
-                            omexml.setMaskID(an.id, shapeIndex, serie);
-                        else
-                            omexml.setMaskID("Shape:" + shapeIndex + ":" + serie, shapeIndex, serie);
-                        omexml.setMaskX(java.lang.Double.valueOf(maskX), shapeIndex, serie);
-                        omexml.setMaskY(java.lang.Double.valueOf(maskY), shapeIndex, serie);
-                        omexml.setMaskTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), shapeIndex, serie);
-                        omexml.setMaskTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), shapeIndex, serie);
-                        omexml.setMaskTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), shapeIndex, serie);
-                        omexml.setMaskWidth(new java.lang.Double(cropWidth * physX), shapeIndex, serie);
-                        omexml.setMaskHeight(new java.lang.Double(cropHeight * physY), shapeIndex, serie);
+                        omexml.setMaskID(shapeId, roiIndex, shapeIndex);
+                        omexml.setMaskX(java.lang.Double.valueOf(pixel.X), roiIndex, shapeIndex);
+                        omexml.setMaskY(java.lang.Double.valueOf(pixel.Y), roiIndex, shapeIndex);
+                        if (scaleX != 1 || scaleY != 1)
+                        {
+                            var transform = new ome.xml.model.AffineTransform();
+                            transform.setA00(java.lang.Double.valueOf(scaleX));
+                            transform.setA01(java.lang.Double.valueOf(0));
+                            transform.setA02(java.lang.Double.valueOf(pixel.X * (1 - scaleX)));
+                            transform.setA10(java.lang.Double.valueOf(0));
+                            transform.setA11(java.lang.Double.valueOf(scaleY));
+                            transform.setA12(java.lang.Double.valueOf(pixel.Y * (1 - scaleY)));
+                            omexml.setMaskTransform(transform, roiIndex, shapeIndex);
+                        }
+                        omexml.setMaskTheZ(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.Z)), roiIndex, shapeIndex);
+                        omexml.setMaskTheC(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.C)), roiIndex, shapeIndex);
+                        omexml.setMaskTheT(new NonNegativeInteger(java.lang.Integer.valueOf(an.coord.T)), roiIndex, shapeIndex);
+                        omexml.setMaskWidth(java.lang.Double.valueOf(cropWidth), roiIndex, shapeIndex);
+                        omexml.setMaskHeight(java.lang.Double.valueOf(cropHeight), roiIndex, shapeIndex);
                         if (an.Text != "")
-                            omexml.setMaskText(an.Text, shapeIndex, serie);
+                            omexml.setMaskText(an.Text, roiIndex, shapeIndex);
                         else
-                            omexml.setMaskText(shapeIndex.ToString(), shapeIndex, serie);
+                            omexml.setMaskText(shapeIndex.ToString(), roiIndex, shapeIndex);
 
                         ome.units.quantity.Length fl = new ome.units.quantity.Length(java.lang.Double.valueOf(an.fontSize), ome.units.UNITS.PIXEL);
-                        omexml.setMaskFontSize(fl, shapeIndex, serie);
+                        omexml.setMaskFontSize(fl, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color col = new ome.xml.model.primitives.Color(an.strokeColor.R, an.strokeColor.G, an.strokeColor.B, an.strokeColor.A);
-                        omexml.setMaskStrokeColor(col, shapeIndex, serie);
+                        omexml.setMaskStrokeColor(col, roiIndex, shapeIndex);
                         ome.units.quantity.Length sw = new ome.units.quantity.Length(java.lang.Double.valueOf(an.strokeWidth), ome.units.UNITS.PIXEL);
-                        omexml.setMaskStrokeWidth(sw, shapeIndex, serie);
+                        omexml.setMaskStrokeWidth(sw, roiIndex, shapeIndex);
                         ome.xml.model.primitives.Color colf = new ome.xml.model.primitives.Color(an.fillColor.R, an.fillColor.G, an.fillColor.B, an.fillColor.A);
-                        omexml.setMaskFillColor(colf, shapeIndex, serie);
-                        omexml.setMaskBinData(bts, shapeIndex, serie);
-                        omexml.setMaskBinDataBigEndian(new java.lang.Boolean(!BitConverter.IsLittleEndian), shapeIndex, serie);
-                        omexml.setMaskBinDataLength(new NonNegativeLong(new java.lang.Long(bts.Length)), shapeIndex, serie);
-                        omexml.setMaskBinDataCompression(ome.xml.model.enums.Compression.NONE, shapeIndex, serie);
-                        shapeIndex++;
+                        omexml.setMaskFillColor(colf, roiIndex, shapeIndex);
+                        omexml.setMaskBinData(maskBytes, roiIndex, shapeIndex);
+                        omexml.setMaskBinDataBigEndian(java.lang.Boolean.valueOf(true), roiIndex, shapeIndex);
+                        long encodedLength = ((maskBytes.LongLength + 2) / 3) * 4;
+                        omexml.setMaskBinDataLength(new NonNegativeLong(java.lang.Long.valueOf(encodedLength)), roiIndex, shapeIndex);
+                        omexml.setMaskBinDataCompression(ome.xml.model.enums.Compression.NONE, roiIndex, shapeIndex);
                     }
-                    i++;
                 }
 
             } // end metadata build loop
 
-            // ---------- Create writer once and attach the metadata ----------
-            loci.formats.ImageWriter writer = null;
+            cancellationToken.ThrowIfCancellationRequested();
+            string destination = Path.GetFullPath(f);
+            string? stage = stageOutput
+                ? Path.Combine(Path.GetDirectoryName(destination)!, ".biolib-ome-" + Guid.NewGuid().ToString("N"))
+                : null;
+            IFormatWriter writer = null;
             try
             {
-                writer = new loci.formats.ImageWriter();
+                if (stage != null)
+                    Directory.CreateDirectory(stage);
+                string output = stage == null ? f : Path.Combine(stage, Path.GetFileName(destination));
+                writer = includesPyramid ? new loci.formats.@out.PyramidOMETiffWriter()
+                    : includesCameraExport ? new loci.formats.@out.OMETiffWriter() : new ImageWriter();
                 writer.setMetadataRetrieve(omexml);
-
-                // setId only once (initializes writer for this output file)
-                writer.setId(f);
-
-                // Write every series / plane
-                for (int serie = 0; serie < files.Length; serie++)
+                if (includesCameraExport)
+                    writer.setWriteSequentially(true);
+                if (writer is loci.formats.@out.TiffWriter tiffWriter && RequiresBigTiffForTiledExport(files, cameraResolutions))
+                    tiffWriter.setBigTiff(true);
+                writer.setId(output);
+                if (includesPyramid)
                 {
-                    BioImage b = files[serie];
-                    writer.setSeries(serie);
-
-                    for (int bu = 0; bu < b.Buffers.Count; bu++)
+                    for (int series = 0; series < files.Length; series++)
                     {
-                        byte[] bts = b.Buffers[bu].GetSaveBytes(BitConverter.IsLittleEndian);
-                        writer.saveBytes(bu, bts);
-                        Progress = ((float)bu / (float)b.Buffers.Count) * 100f;
+                        if (cameraResolutions[series].Length <= 1)
+                            continue;
+                        writer.setSeries(series);
+                        var reduced = new java.util.ArrayList();
+                        for (int level = 1; level < cameraResolutions[series].Length; level++)
+                        {
+                            var resolution = cameraResolutions[series][level];
+                            reduced.add(new loci.formats.Resolution(level, resolution.SizeX, resolution.SizeY));
+                        }
+
+                        writer.setResolutions(reduced);
                     }
                 }
 
+                // Write every series / plane
+                Status = "Writing OME-TIFF pixels";
+                for (int serie = 0; serie < files.Length; serie++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    BioImage b = files[serie];
+                    writer.setSeries(serie);
+                    if (includesPyramid)
+                        writer.setResolution(0);
+
+                    if (cameraResolutions[serie].Length != 0)
+                    {
+                        b.WriteCameraPixelsAsync(writer, cameraResolutions[serie], ReportWrittenPixels, cancellationToken)
+                            .GetAwaiter().GetResult();
+                        continue;
+                    }
+                    if (includesCameraExport)
+                        writer.setInterleaved(false);
+
+                    for (int bu = 0; bu < b.Buffers.Count; bu++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var buffer = b.Buffers[bu];
+                        byte[] bts = buffer.GetSaveBytes(BitConverter.IsLittleEndian);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        writer.saveBytes(bu, bts);
+                        ReportWrittenPixels(buffer.Bytes.LongLength);
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Status = "Finalizing OME-TIFF";
                 writer.close();
+                writer = null;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (writeAcquisitionTimes)
+                    CameraAcquisitionTime.WriteOmeTiff(output, acquisitionStarts);
+                if (tiffOutput)
+                    BigTiffCompatibility.NormalizeDirectoryTags(output, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (stage != null)
+                    File.Move(output, destination, overwrite: true);
+
+                Volatile.Write(ref Progress, 100);
+                Status = "OME-TIFF saved";
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -7169,10 +7154,470 @@ namespace BioLib
                 {
                     try { writer.close(); } catch { }
                 }
+                if (stage != null)
+                {
+                    try { Directory.Delete(stage, recursive: true); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
             }
 
             Recorder.Record($"BioImage.SaveOMESeries(new string[] {{ {string.Join(", ", files.Select(file => $"\"{file}\""))} }}, \"{f}\", BioImage.Planes);");
         }
+        private readonly record struct AnnotationGrid(double X, double Y, double OriginX, double OriginY)
+        {
+            public PointD ToPixel(PointD world) => new((world.X - OriginX) / X, (world.Y - OriginY) / Y);
+
+            public PointD ToWorld(PointD pixel) => new(OriginX + pixel.X * X, OriginY + pixel.Y * Y);
+
+            public RectangleD ToPixel(RectangleD bounds) =>
+                new((bounds.X - OriginX) / X, (bounds.Y - OriginY) / Y, bounds.W / X, bounds.H / Y);
+
+            public RectangleD ToWorld(RectangleD bounds) =>
+                new(OriginX + bounds.X * X, OriginY + bounds.Y * Y, bounds.W * X, bounds.H * Y);
+        }
+
+        private AnnotationGrid GetPhysicalAnnotationGrid()
+        {
+            var root = Resolutions[0];
+            double spacingX = root.PhysicalSizeX is > 0 and < double.PositiveInfinity ? root.PhysicalSizeX : 1;
+            double spacingY = root.PhysicalSizeY is > 0 and < double.PositiveInfinity ? root.PhysicalSizeY : 1;
+            return new(spacingX, spacingY, Volume.Location.X, Volume.Location.Y);
+        }
+
+        private AnnotationGrid GetAnnotationGrid()
+        {
+            var physical = GetPhysicalAnnotationGrid();
+            if (!isPyramidal)
+                return physical;
+            var root = Resolutions[0];
+
+            ITileSchema? schema = OpenSlideBase?.Schema ?? SlideBase?.Schema;
+            if (schema?.Resolutions.TryGetValue(0, out var level) == true &&
+                level.UnitsPerPixel is > 0 and < double.PositiveInfinity)
+                return new(level.UnitsPerPixel, level.UnitsPerPixel, schema.Extent.MinX, -schema.Extent.MaxY);
+
+            // Match the SlideBase grid before the OME reader constructs the slide.
+            double baseSpacing = root.PhysicalSizeX is > 0 and < double.PositiveInfinity ? physical.X : physical.Y;
+            double unit = SlideSourceBase.UseRealResolution ? baseSpacing : 1;
+            return new(unit, unit, root.StageSizeX, root.StageSizeY);
+        }
+
+        private string FormatAnnotationPixelPoints(ROI annotation)
+        {
+            var grid = GetAnnotationGrid();
+            return string.Join(" ", annotation.Points.Select(point => grid.ToPixel(point))
+                .Select(pixel => FormattableString.Invariant($"{pixel.X},{pixel.Y}")));
+        }
+
+        private PointD[] FromAnnotationPixelPoints(PointD[] pixels)
+        {
+            var grid = GetAnnotationGrid();
+            for (int i = 0; i < pixels.Length; i++)
+                pixels[i] = grid.ToWorld(pixels[i]);
+            return pixels;
+        }
+
+        private static ome.units.quantity.Length? MicronLength(double? value) =>
+            value is double length && double.IsFinite(length)
+                ? new ome.units.quantity.Length(java.lang.Double.valueOf(length), ome.units.UNITS.MICROMETER) : null;
+
+        private (double? X, double? Y, double? Z) GetCameraPixelSizes(Resolution resolution) =>
+            ZarrCameraPixelSizes ?? (meta == null
+                ? (resolution.PhysicalSizeX, resolution.PhysicalSizeY, resolution.PhysicalSizeZ)
+                : (ReadOmeLength(meta.getPixelsPhysicalSizeX(series), true),
+                    ReadOmeLength(meta.getPixelsPhysicalSizeY(series), true),
+                    ReadOmeLength(meta.getPixelsPhysicalSizeZ(series), true)));
+
+        private void WriteCameraMeasurements(IMetadata target, int targetSeries,
+            (double? X, double? Y, double? Z) pixelSizes, bool planes, CancellationToken cancellationToken)
+        {
+            var (pixelX, pixelY, pixelZ) = pixelSizes;
+            if (pixelX > 0) target.setPixelsPhysicalSizeX(MicronLength(pixelX), targetSeries);
+            if (pixelY > 0) target.setPixelsPhysicalSizeY(MicronLength(pixelY), targetSeries);
+            if (pixelZ > 0) target.setPixelsPhysicalSizeZ(MicronLength(pixelZ), targetSeries);
+
+            double? stageX, stageY, stageZ;
+            if (meta != null)
+            {
+                var stage = (meta.getRoot() as ome.xml.model.OME)?.getImage(series)?.getStageLabel();
+                stageX = ReadOmeLength(stage?.getX(), true);
+                stageY = ReadOmeLength(stage?.getY(), true);
+                stageZ = ReadOmeLength(stage?.getZ(), true);
+            }
+            else
+            {
+                var stage = cameraZarrMetadata?.GetPlaneMeasurements(new ZCT(0, 0, 0));
+                (stageX, stageY, stageZ) = (stage?.X, stage?.Y, stage?.Z);
+            }
+            if (stageX.HasValue || stageY.HasValue || stageZ.HasValue)
+            {
+                target.setStageLabelName($"StageLabel:{targetSeries}", targetSeries);
+                target.setStageLabelX(MicronLength(stageX), targetSeries);
+                target.setStageLabelY(MicronLength(stageY), targetSeries);
+                target.setStageLabelZ(MicronLength(stageZ), targetSeries);
+            }
+
+            if (!planes)
+                return;
+
+            int outputPlane = 0;
+            if (meta != null)
+            {
+                for (int index = 0; index < meta.getPlaneCount(series); index++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var z = meta.getPlaneTheZ(series, index);
+                    var c = meta.getPlaneTheC(series, index);
+                    var t = meta.getPlaneTheT(series, index);
+                    if (z == null || c == null || t == null)
+                        continue;
+                    WritePlane(z, c, t,
+                        meta.getPlaneDeltaT(series, index)?.value(ome.units.UNITS.SECOND)?.doubleValue(),
+                        meta.getPlaneExposureTime(series, index)?.value(ome.units.UNITS.SECOND)?.doubleValue(),
+                        ReadOmeLength(meta.getPlanePositionX(series, index), true),
+                        ReadOmeLength(meta.getPlanePositionY(series, index), true),
+                        ReadOmeLength(meta.getPlanePositionZ(series, index), true));
+                }
+            }
+            else if (cameraZarrMetadata != null)
+            {
+                for (int t = 0; t < SizeT; t++)
+                for (int z = 0; z < SizeZ; z++)
+                for (int c = 0; c < SizeC; c++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var position = cameraZarrMetadata.GetPlaneMeasurements(new ZCT(z, c, t));
+                    if (position != default)
+                        WritePlane(new NonNegativeInteger(java.lang.Integer.valueOf(z)), new NonNegativeInteger(java.lang.Integer.valueOf(c)),
+                            new NonNegativeInteger(java.lang.Integer.valueOf(t)),
+                            position.ElapsedSeconds, position.ExposureSeconds, position.X, position.Y, position.Z);
+                }
+            }
+
+            void WritePlane(NonNegativeInteger z, NonNegativeInteger c, NonNegativeInteger t,
+                double? elapsed, double? exposure, double? x, double? y, double? stageZForPlane)
+            {
+                target.setPlaneTheZ(z, targetSeries, outputPlane);
+                target.setPlaneTheC(c, targetSeries, outputPlane);
+                target.setPlaneTheT(t, targetSeries, outputPlane);
+                if (elapsed is >= 0 and < double.PositiveInfinity)
+                    target.setPlaneDeltaT(new ome.units.quantity.Time(java.lang.Double.valueOf(elapsed.Value), ome.units.UNITS.SECOND), targetSeries, outputPlane);
+                if (exposure is > 0 and < double.PositiveInfinity)
+                    target.setPlaneExposureTime(new ome.units.quantity.Time(java.lang.Double.valueOf(exposure.Value), ome.units.UNITS.SECOND), targetSeries, outputPlane);
+                if (x.HasValue) target.setPlanePositionX(MicronLength(x), targetSeries, outputPlane);
+                if (y.HasValue) target.setPlanePositionY(MicronLength(y), targetSeries, outputPlane);
+                if (stageZForPlane.HasValue) target.setPlanePositionZ(MicronLength(stageZForPlane), targetSeries, outputPlane);
+                outputPlane++;
+            }
+        }
+
+        private bool UsesTiffReaderForCameraExport =>
+            !useInMemoryBuffersAsSource && !IsZarrSource &&
+            (isPyramidal || Buffers.Count != (long)SizeZ * SizeC * SizeT);
+
+        private bool WritesTiledOmeTiff(Resolution[] resolutions) =>
+            zarrTiffSource != null || (UsesTiffReaderForCameraExport &&
+                resolutions.Any(level => (long)level.SizeX * level.SizeY > OmeTiffTileSize * OmeTiffTileSize));
+
+        private static bool RequiresBigTiffForTiledExport(BioImage[] images, Resolution[][] exportResolutions)
+        {
+            // Bio-Formats estimates the base raster. Include the native overviews and padding of edge tiles.
+            double bytes = 0;
+            bool tiledExport = false;
+            for (int series = 0; series < images.Length; series++)
+            {
+                var image = images[series];
+                var resolutions = exportResolutions[series];
+                if (resolutions.Length == 0)
+                {
+                    bytes += image.Buffers.Sum(buffer => (double)buffer.Bytes.LongLength);
+                    continue;
+                }
+
+                bool tiledSeries = image.WritesTiledOmeTiff(resolutions);
+                tiledExport |= tiledSeries;
+                double planes = (double)image.SizeZ * image.SizeC * image.SizeT;
+                foreach (var level in resolutions)
+                {
+                    if (!tiledSeries)
+                    {
+                        bytes += planes * level.SizeX * level.SizeY * GetBytesPerPixel(level.PixelFormat);
+                        continue;
+                    }
+
+                    double tiles = Math.Ceiling(level.SizeX / (double)OmeTiffTileSize) *
+                        Math.Ceiling(level.SizeY / (double)OmeTiffTileSize);
+                    double tileBytes = OmeTiffTileSize * OmeTiffTileSize * GetBytesPerPixel(level.PixelFormat);
+                    bytes += planes * (tiles * (tileBytes + 8) + 4096);
+                }
+            }
+
+            return tiledExport && bytes >= 1L << 32;
+        }
+
+        private Resolution[] GetCameraExportResolutions()
+        {
+            if (zarrTiffSource != null)
+                return Resolutions.ToArray();
+            if (mosaicFieldSource == null && TimeLapseRecovery?.Recovered != SizeT && CaptureSettings == default &&
+                ZarrCameraPixelSizes == null && CameraPyramidCalibration == null)
+                return [];
+            if (zarrCameraExportPyramid is { } pyramid)
+                return [Resolutions[0], .. pyramid.Levels];
+            int count = useInMemoryBuffersAsSource ? 1 : Math.Clamp(PyramidNativeLevelCount, 1, Resolutions.Count);
+            return Resolutions.Take(count).ToArray();
+        }
+
+        private static IEnumerable<(int X, int Y, int Width, int Height)> GetTiffTileRegions(
+            Resolution resolution, int tileWidth, int tileHeight)
+        {
+            for (int tileY = 0; tileY <= (resolution.SizeY - 1) / tileHeight; tileY++)
+            for (int tileX = 0; tileX <= (resolution.SizeX - 1) / tileWidth; tileX++)
+            {
+                int x = tileX * tileWidth;
+                int y = tileY * tileHeight;
+                yield return (x, y, Math.Min(tileWidth, resolution.SizeX - x), Math.Min(tileHeight, resolution.SizeY - y));
+            }
+        }
+
+        private void WriteTiffSourcePixels(IFormatWriter writer, Resolution[] resolutions,
+            Action<long> reportWrittenPixels, CancellationToken cancellationToken)
+        {
+            bool tiled = WritesTiledOmeTiff(resolutions);
+            var format = resolutions[0].PixelFormat;
+            bool rgb = format is PixelFormat.Format24bppRgb or PixelFormat.Format48bppRgb;
+            int bytesPerPixel = GetBytesPerPixel(format);
+            int sampleBytes = rgb ? bytesPerPixel / 3 : bytesPerPixel;
+            var reader = new ImageReader();
+            try
+            {
+                string sourcePath = SourceFile.Replace('\\', '/');
+                ConfigureBioFormatsResolutions(reader, sourcePath);
+                reader.setId(sourcePath);
+                reader.setSeries(series);
+                writer.setInterleaved(rgb);
+
+                int tileWidth = 0;
+                int tileHeight = 0;
+                if (tiled)
+                {
+                    tileWidth = writer.setTileSizeX(OmeTiffTileSize);
+                    tileHeight = writer.setTileSizeY(OmeTiffTileSize);
+                    if (tileWidth <= 0 || tileHeight <= 0)
+                        throw new InvalidDataException("The OME-TIFF writer did not accept a tiled layout.");
+                }
+
+                for (int level = 0; level < resolutions.Length; level++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    reader.setResolution(level);
+                    writer.setResolution(level);
+                    var resolution = resolutions[level];
+                    if (reader.getSizeX() != resolution.SizeX || reader.getSizeY() != resolution.SizeY ||
+                        reader.getSizeZ() != SizeZ || reader.getSizeT() != SizeT || reader.getEffectiveSizeC() != SizeC)
+                        throw new InvalidDataException($"TIFF level {level} dimensions changed after export preparation.");
+                    bool sourceIsPlanar = rgb && !reader.isInterleaved();
+                    bool swapByteOrder = sampleBytes == 2 && reader.isLittleEndian() != BitConverter.IsLittleEndian;
+
+                    int outputPlane = 0;
+                    for (int t = 0; t < SizeT; t++)
+                    for (int z = 0; z < SizeZ; z++)
+                    for (int c = 0; c < SizeC; c++)
+                    {
+                        int sourcePlane = reader.getIndex(z, c, t);
+                        foreach (var (x, y, width, height) in GetTiffTileRegions(resolution,
+                            tiled ? tileWidth : resolution.SizeX, tiled ? tileHeight : resolution.SizeY))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            byte[] bytes = reader.openBytes(sourcePlane, x, y, width, height);
+                            int expectedBytes = checked(width * height * bytesPerPixel);
+                            if (bytes.Length != expectedBytes)
+                                throw new InvalidDataException($"TIFF level {level} plane {outputPlane + 1} region ({x}, {y}) is incomplete.");
+
+                            if (sourceIsPlanar)
+                                bytes = Bitmap.ConvertToInterleaved(bytes, format, width, height);
+                            if (swapByteOrder)
+                                SwapBytePairsInPlace(bytes);
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.saveBytes(outputPlane, bytes, x, y, width, height);
+                            reportWrittenPixels(expectedBytes);
+                        }
+
+                        outputPlane++;
+                    }
+                }
+            }
+            finally
+            {
+                reader.close();
+                if (tiled)
+                {
+                    writer.setTileSizeX(0);
+                    writer.setTileSizeY(0);
+                }
+            }
+        }
+
+        private async Task WriteZarrTiffPixelsAsync(IFormatWriter writer, Resolution[] resolutions, string source,
+            Action<long> reportWrittenPixels, CancellationToken cancellationToken)
+        {
+            await using var reader = await OmeZarrReader.OpenAsync(source, cancellationToken).ConfigureAwait(false);
+            var multiscale = await reader.AsMultiscaleImageAsync(cancellationToken).ConfigureAwait(false);
+            var sources = (await multiscale.OpenAllResolutionLevelsAsync(ct: cancellationToken).ConfigureAwait(false)).ToArray();
+            if (sources.Length != resolutions.Length)
+                throw new InvalidDataException("The Zarr pyramid changed after export preparation.");
+
+            var format = resolutions[0].PixelFormat;
+            bool rgb = format is PixelFormat.Format24bppRgb or PixelFormat.Format48bppRgb;
+            int bytesPerPixel = GetBytesPerPixel(format);
+            int sampleBytes = rgb ? bytesPerPixel / 3 : bytesPerPixel;
+            writer.setInterleaved(rgb);
+            int tileWidth = writer.setTileSizeX(OmeTiffTileSize);
+            int tileHeight = writer.setTileSizeY(OmeTiffTileSize);
+            try
+            {
+                if (tileWidth <= 0 || tileHeight <= 0)
+                    throw new InvalidDataException("The OME-TIFF writer did not accept a tiled layout.");
+
+                for (int level = 0; level < resolutions.Length; level++)
+                {
+                    writer.setResolution(level);
+                    var node = sources[level];
+                    var resolution = resolutions[level];
+                    if (!ZarrConversion.SupportsTiledExport(node) || GetAxisSize(node, "x") != resolution.SizeX || GetAxisSize(node, "y") != resolution.SizeY ||
+                        GetAxisSize(node, "z", 1) != SizeZ || GetAxisSize(node, "t", 1) != SizeT ||
+                        GetAxisSize(node, "c", 1) != checked(SizeC * (rgb ? 3 : 1)) ||
+                        !string.Equals(node.DataType, sampleBytes == 1 ? "uint8" : "uint16", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"Zarr level {level} dimensions or pixel type changed after export preparation.");
+
+                    int plane = 0;
+                    for (int t = 0; t < SizeT; t++)
+                    for (int z = 0; z < SizeZ; z++)
+                    for (int c = 0; c < SizeC; c++)
+                    {
+                        var coordinate = new ZCT(z, c, t);
+                        foreach (var (x, y, width, height) in GetTiffTileRegions(resolution, tileWidth, tileHeight))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var bytes = rgb
+                                ? await ReadZarrRgbTileAsync(node, x, y, width, height, coordinate, sampleBytes,
+                                    requireComplete: true, cancellationToken).ConfigureAwait(false)
+                                : (await node.ReadTileAsync(x, y, width, height, t: t, c: c, z: z,
+                                    ct: cancellationToken).ConfigureAwait(false))?.Data;
+                            int expectedBytes = checked(width * height * bytesPerPixel);
+                            if (bytes?.Length != expectedBytes)
+                                throw new InvalidDataException($"Zarr level {level} plane {plane + 1} tile ({x}, {y}) is incomplete.");
+
+                            if (rgb)
+                                for (int pixel = 0; pixel < bytes.Length; pixel += bytesPerPixel)
+                                    for (int sample = 0; sample < sampleBytes; sample++)
+                                        (bytes[pixel + sample], bytes[pixel + 2 * sampleBytes + sample]) =
+                                            (bytes[pixel + 2 * sampleBytes + sample], bytes[pixel + sample]);
+                            if (sampleBytes == 2 && !BitConverter.IsLittleEndian)
+                                SwapBytePairsInPlace(bytes);
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.saveBytes(plane, bytes, x, y, width, height);
+                            reportWrittenPixels(expectedBytes);
+                        }
+
+                        plane++;
+                    }
+                }
+            }
+            finally
+            {
+                writer.setTileSizeX(0);
+                writer.setTileSizeY(0);
+            }
+        }
+
+        private async Task WriteCameraPixelsAsync(IFormatWriter writer, Resolution[] resolutions,
+            Action<long> reportWrittenPixels, CancellationToken cancellationToken)
+        {
+            if (zarrTiffSource is { } zarrSource)
+            {
+                await WriteZarrTiffPixelsAsync(writer, resolutions, zarrSource, reportWrittenPixels, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            if (UsesTiffReaderForCameraExport)
+            {
+                WriteTiffSourcePixels(writer, resolutions, reportWrittenPixels, cancellationToken);
+                return;
+            }
+
+            var format = resolutions[0].PixelFormat;
+            int bytesPerPixel = GetBytesPerPixel(format);
+            bool rgb = format is PixelFormat.Format24bppRgb or PixelFormat.Format48bppRgb;
+            int sampleBytes = rgb ? bytesPerPixel / 3 : bytesPerPixel;
+            bool nativeZarr = IsZarrSource;
+            var pyramid = zarrCameraExportPyramid;
+            await using var zarr = pyramid is { } source ? await OmeZarrReader.OpenAsync(source.Source, cancellationToken).ConfigureAwait(false) : null;
+            var multiscale = zarr == null ? null : await zarr.AsMultiscaleImageAsync(cancellationToken).ConfigureAwait(false);
+            writer.setInterleaved(rgb);
+            for (int level = 0; level < resolutions.Length; level++)
+            {
+                writer.setResolution(level);
+                var resolution = resolutions[level];
+                int width = resolution.SizeX;
+                int height = resolution.SizeY;
+                int expectedBytes = checked(width * height * bytesPerPixel);
+                var reduced = level > 0 && pyramid is { } stored
+                    ? await multiscale!.OpenResolutionLevelAsync(stored.MultiscaleIndex, stored.FirstReducedLevel + level - 1, cancellationToken)
+                        .ConfigureAwait(false)
+                    : null;
+
+                int outputPlane = 0;
+                for (int t = 0; t < SizeT; t++)
+                for (int z = 0; z < SizeZ; z++)
+                for (int c = 0; c < SizeC; c++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var coordinate = new ZCT(z, c, t);
+                    int frame = GetFrameIndex(z, c, t);
+                    byte[] bytes;
+                    bool littleEndian = true;
+                    if (reduced != null)
+                    {
+                        bytes = rgb
+                            ? await ReadZarrRgbTileAsync(reduced, 0, 0, width, height, coordinate, sampleBytes,
+                                cancellationToken: cancellationToken).ConfigureAwait(false)
+                            : (await reduced.ReadTileAsync(0, 0, width, height, z: z, c: c, t: t,
+                                ct: cancellationToken).ConfigureAwait(false)).Data;
+                    }
+                    else if (nativeZarr)
+                    {
+                        bytes = await GetTileBytesRaw(frame, level, 0, 0, width, height, coordinate, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var buffer = Buffers[frame];
+                        bytes = (byte[])buffer.Bytes.Clone();
+                        littleEndian = buffer.LittleEndian;
+                    }
+
+                    if (bytes.Length != expectedBytes)
+                        throw new InvalidDataException($"Camera plane {outputPlane + 1} at level {level} has {bytes.Length} bytes, expected {expectedBytes}.");
+                    // Flat 16-bit TIFF buffers already store samples in RGB order.
+                    if (rgb && (nativeZarr || useInMemoryBuffersAsSource || sampleBytes == 1))
+                        for (int index = 0; index < bytes.Length; index += bytesPerPixel)
+                            for (int sample = 0; sample < sampleBytes; sample++)
+                                (bytes[index + sample], bytes[index + 2 * sampleBytes + sample]) =
+                                    (bytes[index + 2 * sampleBytes + sample], bytes[index + sample]);
+                    if (sampleBytes == 2 && littleEndian != BitConverter.IsLittleEndian)
+                        SwapBytePairsInPlace(bytes);
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.saveBytes(outputPlane++, bytes);
+                    reportWrittenPixels(expectedBytes);
+                }
+            }
+        }
+
         public static Random rng = new Random();
         public static void SaveZarr(BioImage b, string outputFile)
         {
@@ -7842,6 +8287,61 @@ namespace BioLib
         /// @param tileSizeY The tileSizeY parameter is the height of each tile in pixels when tiling
         /// the images. <summary>
         /// The function "OpenOME" opens a bioimage file, with options to specify the series, whether to
+        private static byte[] PackOmeMask(byte[] pixels)
+        {
+            var packed = new byte[(pixels.LongLength + 7) / 8];
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                if (pixels[i] != 0)
+                    packed[i >> 3] |= (byte)(0x80 >> (i & 7));
+            }
+            return packed;
+        }
+
+        private static bool TryUnpackOmeMask(ref byte[] data, double width, double height, out int columns, out int rows)
+        {
+            columns = rows = 0;
+            if (data == null || width is < 1 or > int.MaxValue || height is < 1 or > int.MaxValue ||
+                width != Math.Truncate(width) || height != Math.Truncate(height))
+                return false;
+
+            long pixelCount = (long)width * (long)height;
+            if (pixelCount > Array.MaxLength || (pixelCount + 7) / 8 != data.LongLength)
+                return false;
+
+            var pixels = new byte[pixelCount];
+            for (int i = 0; i < pixels.Length; i++)
+                pixels[i] = (data[i >> 3] & (0x80 >> (i & 7))) != 0 ? (byte)255 : (byte)0;
+            // Earlier BioLib versions stored a byte per pixel, including one-pixel masks.
+            if (pixelCount == 1 && data[0] != 0)
+                pixels[0] = 255;
+            data = pixels;
+            columns = (int)width;
+            rows = (int)height;
+            return true;
+        }
+
+        private static Color ReadOmeMaskColor(ome.xml.model.primitives.Color color) => new()
+        {
+            A = (byte)color.getAlpha(),
+            R = (byte)color.getRed(),
+            G = (byte)color.getGreen(),
+            B = (byte)color.getBlue()
+        };
+
+        private static AnnotationGrid GetOmeMaskTransform(ome.xml.model.AffineTransform? transform)
+        {
+            double scaleX = transform?.getA00()?.doubleValue() ?? 1;
+            double scaleY = transform?.getA11()?.doubleValue() ?? 1;
+            if (scaleX is not (> 0 and < double.PositiveInfinity) ||
+                scaleY is not (> 0 and < double.PositiveInfinity) ||
+                (transform?.getA01()?.doubleValue() ?? 0) != 0 ||
+                (transform?.getA10()?.doubleValue() ?? 0) != 0)
+                return new(1, 1, 0, 0);
+
+            return new(scaleX, scaleY, transform?.getA02()?.doubleValue() ?? 0, transform?.getA12()?.doubleValue() ?? 0);
+        }
+
         private static (int Width, int Height) GetMaskDimensionsForOmeMask(BioImage image, byte[] maskBytes, double maskPhysicalWidth, double maskPhysicalHeight)
         {
             if (maskBytes == null || maskBytes.Length == 0)
@@ -7943,7 +8443,8 @@ namespace BioLib
                 throw new InvalidDataException("File is empty or null");
             EnsureBioFormatsInitialized();
             Console.WriteLine("OpenOME " + file);
-            reader = new ImageReader();
+            string readerPath = file.Replace("\\", "/");
+            var reader = new ImageReader();
             if (tileSizeX == 0)
                 tileSizeX = 1920;
             if (tileSizeY == 0)
@@ -7951,32 +8452,34 @@ namespace BioLib
             progFile = file;
             BioImage b = new BioImage(file);
             b.Loading = true;
-            if (b.meta == null)
-                b.meta = service.createOMEXMLMetadata();
-            string f = file.Replace("\\", "/");
-            string cf = reader.getCurrentFile();
-            if (cf != null)
-                cf = cf.Replace("\\", "/");
-            if (cf != f)
+            b.meta = service.createOMEXMLMetadata();
+            reader.setMetadataStore(b.meta);
+            reader.setOriginalMetadataPopulated(true);
+            reader.setMetadataFiltered(false);
+            try
+            {
+                Status = "Opening file " + b.Filename;
+                ConfigureBioFormatsResolutions(reader, readerPath);
+                reader.setId(readerPath);
+            }
+            catch (Exception e)
             {
                 reader.close();
-                reader.setMetadataStore(b.meta);
-                reader.setOriginalMetadataPopulated(true);
-                reader.setMetadataFiltered(false);
-                try
-                {
-                    Status = "Opening file " + b.Filename;
-                    reader.setId(f);
-                }
-                catch (Exception e)
-            {
                 Console.WriteLine(e.Message);
                 return null;
-            }
             }
 
             //status = "Reading OME Metadata.";
             reader.setSeries(serie);
+            bool isOmeTiff = reader.getReader() is OMETiffReader;
+            if (isOmeTiff)
+            {
+                b.CameraPyramidCalibration = PyramidPixelCalibration.ReadOme(b.meta, serie);
+                b.mosaicFieldSource = CameraFieldSource.ReadOme(b.meta, serie)?.WithCalibration((
+                    ReadOmeLength(b.meta.getPixelsPhysicalSizeX(serie), true),
+                    ReadOmeLength(b.meta.getPixelsPhysicalSizeY(serie), true),
+                    ReadOmeLength(b.meta.getPixelsPhysicalSizeZ(serie), true)));
+            }
             int RGBChannelCount = reader.getRGBChannelCount();
             //OME reader.getBitsPerPixel(); sometimes returns incorrect bits per pixel, like when opening ImageJ images.
             //So we check the pixel type from xml metadata and if it fails we use the readers value.
@@ -7999,6 +8502,16 @@ namespace BioLib
             b.sizeC = reader.getSizeC();
             b.sizeZ = reader.getSizeZ();
             b.sizeT = reader.getSizeT();
+            double? nominalInterval = b.meta.getPixelsTimeIncrement(serie)?.value(ome.units.UNITS.SECOND)?.doubleValue();
+            if (nominalInterval is > 0 and < double.PositiveInfinity)
+                b.frameInterval = nominalInterval.Value;
+            if (isOmeTiff)
+            {
+                b.TimeLapseRecovery = CameraTimeLapseRecovery.ReadOme(b.meta, serie, b.sizeT);
+                b.CaptureSettings = CameraCaptureSettings.ReadOme(b.meta, serie);
+                if (b.meta.getImageAcquisitionDate(serie) != null)
+                    b.AcquisitionStartUtc = CameraAcquisitionTime.ReadTiff(file, serie, b.meta.getImageID(serie));
+            }
             b.littleEndian = reader.isLittleEndian();
             b.seriesCount = reader.getSeriesCount();
             b.imagesPerSeries = reader.getImageCount();
@@ -8006,7 +8519,7 @@ namespace BioLib
             List<Resolution> ress = new List<Resolution>();
             b.series = serie;
             string order = reader.getDimensionOrder();
-            if (vips && tile)
+            if (vips && tile && reader.hasFlattenedResolutions())
                 OpenVips(b);
             //Lets get the channels and initialize them
             int i = 0;
@@ -8182,22 +8695,6 @@ namespace BioLib
                 if (baseUnitsPerPixel > 0)
                     b.Resolution = baseUnitsPerPixel;
             }
-            try
-            {
-                string s = b.meta.getStageLabelName(serie);
-                if (s != null)
-                {
-                    Resolution res = new Resolution(b.SizeX, b.SizeY, PixelFormat, b.PhysicalSizeX, b.PhysicalSizeY, b.PhysicalSizeZ,
-                        b.meta.getStageLabelX(serie).value().doubleValue(),
-                        b.meta.getStageLabelY(serie).value().doubleValue(),
-                        b.meta.getStageLabelZ(serie).value().doubleValue());
-                }
-            }
-            catch (Exception e)
-            {
-                Console.WriteLine("No Stage Cooordinates");
-            }
-
             b.Volume = new VolumeD(new Point3D(b.StageSizeX, b.StageSizeY, b.StageSizeZ), new Point3D(b.PhysicalSizeX * SizeX, b.PhysicalSizeY * SizeY, b.PhysicalSizeZ * SizeZ));
             int rc = b.meta.getROICount();
             HashSet<string> referencedRoiIds = GetReferencedRoiIds(b.meta, serie);
@@ -8254,9 +8751,8 @@ namespace BioLib
                     {
                         an.type = ROI.Type.Point;
                         an.id = b.meta.getPointID(im, sc);
-                        double dx = b.meta.getPointX(im, sc).doubleValue();
-                        double dy = b.meta.getPointY(im, sc).doubleValue();
-                        an.AddPoint(b.ToStageSpace(new PointD(dx, dy)));
+                        var pixel = new PointD(b.meta.getPointX(im, sc).doubleValue(), b.meta.getPointY(im, sc).doubleValue());
+                        an.Points = [isOmeTiff ? b.GetAnnotationGrid().ToWorld(pixel) : b.ToStageSpace(pixel)];
                         an.coord = new ZCT();
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getPointTheZ(im, sc);
                         if (nz != null)
@@ -8294,8 +8790,10 @@ namespace BioLib
                         double px2 = b.meta.getLineX2(im, sc).doubleValue();
                         double py2 = b.meta.getLineY2(im, sc).doubleValue();
                         List<PointD> pds = new List<PointD>();
-                        pds.Add(b.ToStageSpace(new PointD(px1, py1)));
-                        pds.Add(b.ToStageSpace(new PointD(px2, py2)));
+                        var first = new PointD(px1, py1);
+                        var second = new PointD(px2, py2);
+                        pds.Add(isOmeTiff ? b.GetAnnotationGrid().ToWorld(first) : b.ToStageSpace(first));
+                        pds.Add(isOmeTiff ? b.GetAnnotationGrid().ToWorld(second) : b.ToStageSpace(second));
                         an.Points = pds;
                         an.UpdateBoundingBox();
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getLineTheZ(im, sc);
@@ -8334,7 +8832,8 @@ namespace BioLib
                         double py = b.meta.getRectangleY(im, sc).doubleValue();
                         double pw = b.meta.getRectangleWidth(im, sc).doubleValue();
                         double ph = b.meta.getRectangleHeight(im, sc).doubleValue();
-                        an.BoundingBox = b.ToStageSpace(new RectangleD(px, py, pw, ph));
+                        var pixels = new RectangleD(px, py, pw, ph);
+                        an.BoundingBox = isOmeTiff ? b.GetAnnotationGrid().ToWorld(pixels) : b.ToStageSpace(pixels);
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getRectangleTheZ(im, sc);
                         if (nz != null)
                             co.Z = nz.getNumberValue().intValue();
@@ -8372,14 +8871,10 @@ namespace BioLib
                         an.id = b.meta.getEllipseID(im, sc);
                         double px = b.meta.getEllipseX(im, sc).doubleValue();
                         double py = b.meta.getEllipseY(im, sc).doubleValue();
-                        double ew = b.meta.getEllipseRadiusX(im, sc).doubleValue();
-                        double eh = b.meta.getEllipseRadiusY(im, sc).doubleValue();
-                        //We convert the ellipse radius to Rectangle
-                        double w = ew * 2;
-                        double h = eh * 2;
-                        double x = px - ew;
-                        double y = py - eh;
-                        an.BoundingBox = b.ToStageSpace(new RectangleD(x, y, w, h));
+                        double radiusX = b.meta.getEllipseRadiusX(im, sc).doubleValue();
+                        double radiusY = b.meta.getEllipseRadiusY(im, sc).doubleValue();
+                        var pixels = new RectangleD(px - radiusX, py - radiusY, radiusX * 2, radiusY * 2);
+                        an.BoundingBox = isOmeTiff ? b.GetAnnotationGrid().ToWorld(pixels) : b.ToStageSpace(pixels);
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getEllipseTheZ(im, sc);
                         if (nz != null)
                             co.Z = nz.getNumberValue().intValue();
@@ -8415,7 +8910,7 @@ namespace BioLib
                         an.closed = true;
                         string pxs = b.meta.getPolygonPoints(im, sc);
                         PointD[] pts = an.stringToPoints(pxs);
-                        pts = b.ToStageSpace(pts);
+                        pts = isOmeTiff ? b.FromAnnotationPixelPoints(pts) : b.ToStageSpace(pts);
                         if (pts.Length > 100)
                         {
                             an.type = ROI.Type.Freeform;
@@ -8455,11 +8950,7 @@ namespace BioLib
                         an.id = b.meta.getPolylineID(im, sc);
                         string pxs = b.meta.getPolylinePoints(im, sc);
                         PointD[] pts = an.stringToPoints(pxs);
-                        for (int pi = 0; pi < pts.Length; pi++)
-                        {
-                            pts[pi] = b.ToStageSpace(pts[pi]);
-                        }
-                        an.AddPoints(pts);
+                        an.AddPoints(isOmeTiff ? b.FromAnnotationPixelPoints(pts) : pts.Select(point => b.ToStageSpace(point)).ToArray());
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getPolylineTheZ(im, sc);
                         if (nz != null)
                             co.Z = nz.getNumberValue().intValue();
@@ -8505,7 +8996,7 @@ namespace BioLib
 
                         ome.units.quantity.Length fl = b.meta.getLabelFontSize(im, sc);
                         if (fl != null)
-                            an.fontSize = fl.value().intValue();
+                            an.fontSize = (float)fl.value().floatValue();
                         ome.xml.model.enums.FontFamily ff = b.meta.getLabelFontFamily(im, sc);
                         if (ff != null)
                             an.family = ff.name();
@@ -8518,31 +9009,41 @@ namespace BioLib
                         ome.xml.model.primitives.Color colf = b.meta.getLabelFillColor(im, sc);
                         if (colf != null)
                             an.fillColor = Color.FromArgb(colf.getAlpha(), colf.getRed(), colf.getGreen(), colf.getBlue());
-                        PointD p = new PointD(b.meta.getLabelX(im, sc).doubleValue(), b.meta.getLabelY(im, sc).doubleValue());
-                        an.UpdatePoint(b.ToStageSpace(p),0);
+                        var pixel = new PointD(b.meta.getLabelX(im, sc).doubleValue(), b.meta.getLabelY(im, sc).doubleValue());
+                        an.Points = [isOmeTiff ? b.GetAnnotationGrid().ToWorld(pixel) : b.ToStageSpace(pixel)];
                         an.Text = b.meta.getLabelText(im, sc);
                     }
                     else
                     if (typ == "Mask")
                     {
                         byte[] bts = b.meta.getMaskBinData(im, sc);
-                        bool end = b.meta.getMaskBinDataBigEndian(im, sc).booleanValue();
+
                         double h = b.meta.getMaskHeight(im, sc).doubleValue();
                         double w = b.meta.getMaskWidth(im, sc).doubleValue();
                         double x = b.meta.getMaskX(im, sc).doubleValue();
                         double y = b.meta.getMaskY(im, sc).doubleValue();
                         if (bts == null || bts.Length == 0)
                             continue;
-                        var maskDimensions = GetMaskDimensionsForOmeMask(b, bts, w, h);
-                        int maskWidth = maskDimensions.Width;
-                        int maskHeight = maskDimensions.Height;
-                        if (maskWidth <= 0 || maskHeight <= 0)
+                        int maskWidth = 0, maskHeight = 0;
+                        double physX, physY;
+                        PointD stageLoc;
+                        if (isOmeTiff && TryUnpackOmeMask(ref bts, w, h, out maskWidth, out maskHeight))
                         {
-                            continue;
+                            var grid = b.GetPhysicalAnnotationGrid();
+                            var transform = GetOmeMaskTransform(b.meta.getMaskTransform(im, sc));
+                            stageLoc = grid.ToWorld(transform.ToWorld(new PointD(x, y)));
+                            physX = grid.X * transform.X;
+                            physY = grid.Y * transform.Y;
                         }
-                        double physX = w > 0 ? w / maskWidth : (b.PhysicalSizeX > 0 ? b.PhysicalSizeX : 1.0);
-                        double physY = h > 0 ? h / maskHeight : (b.PhysicalSizeY > 0 ? b.PhysicalSizeY : 1.0);
-                        PointD stageLoc = b.ToStageSpace(new PointD(x, y));
+                        else
+                        {
+                            (maskWidth, maskHeight) = GetMaskDimensionsForOmeMask(b, bts, w, h);
+                            if (maskWidth <= 0 || maskHeight <= 0)
+                                continue;
+                            physX = w > 0 ? w / maskWidth : (b.PhysicalSizeX > 0 ? b.PhysicalSizeX : 1.0);
+                            physY = h > 0 ? h / maskHeight : (b.PhysicalSizeY > 0 ? b.PhysicalSizeY : 1.0);
+                            stageLoc = b.ToStageSpace(new PointD(x, y));
+                        }
                         an = ROI.CreateMask(
                             co,
                             bts,
@@ -8554,6 +9055,9 @@ namespace BioLib
                             preserveDimensions: true);
                         an.Text = b.meta.getMaskText(im, sc);
                         an.id = b.meta.getMaskID(im, sc);
+                        an.roiID = roiID;
+                        an.roiName = roiName;
+                        an.shapeIndex = sc;
                         an.UpdateBoundingBox();
                         ome.xml.model.primitives.NonNegativeInteger nz = b.meta.getMaskTheZ(im, sc);
                         if (nz != null)
@@ -8574,13 +9078,13 @@ namespace BioLib
                             an.family = ff.name();
                         ome.xml.model.primitives.Color col = b.meta.getMaskStrokeColor(im, sc);
                         if (col != null)
-                            an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
+                            an.strokeColor = ReadOmeMaskColor(col);
                         ome.units.quantity.Length fw = b.meta.getMaskStrokeWidth(im, sc);
                         if (fw != null)
                             an.strokeWidth = (float)fw.value().floatValue();
                         ome.xml.model.primitives.Color colf = b.meta.getMaskFillColor(im, sc);
                         if (colf != null)
-                            an.fillColor = Color.FromArgb(colf.getAlpha(), colf.getRed(), colf.getGreen(), colf.getBlue());
+                            an.fillColor = ReadOmeMaskColor(colf);
                     }
                     b.Annotations.Add(an);
                 }
@@ -8604,12 +9108,11 @@ namespace BioLib
             b.Buffers = new List<Bitmap>();
             if (b.Type == ImageType.pyramidal)
             {
-
                 try
                 {
-
-                    string st = OpenSlideImage.DetectVendor(file);
-                    if (st != null && !file.EndsWith("ome.tif") && useOpenSlide)
+                    if (useOpenSlide && reader.hasFlattenedResolutions() &&
+                        !file.EndsWith("ome.tif", StringComparison.OrdinalIgnoreCase) &&
+                        OpenSlideImage.DetectVendor(file) != null)
                     {
                         Status = "Opening file with OpenSlide.";
                         Console.WriteLine("Opening file with OpenSlide.");
@@ -8660,7 +9163,8 @@ namespace BioLib
                         Progress = ((float)p / (float)pages) * 100;
                         Bitmap bf;
                         byte[] bytes = reader.openBytes(p);
-                        if (PixelFormat == PixelFormat.Format48bppRgb)
+                        // OME-TIFF may expose planar samples even when its TIFF strips are packed.
+                        if (PixelFormat == PixelFormat.Format48bppRgb && !isOmeTiff)
                         {
                             inter = true;
                         }
@@ -8670,6 +9174,9 @@ namespace BioLib
                             inter = true;
                         }
                         bf = new Bitmap(file, SizeX, SizeY, PixelFormat, bytes, new ZCT(z, c, t), p, null, b.littleEndian, inter);
+                        // AForge stores 24-bit display buffers in BGR order.
+                        if (isOmeTiff && PixelFormat == PixelFormat.Format24bppRgb)
+                            bf.SwitchRedBlue();
                         b.Buffers.Add(bf);
                     }
                 }
@@ -8703,13 +9210,9 @@ namespace BioLib
                 {
                     Plane pl = new Plane();
                     pl.Coordinate = new ZCT();
-                    double px = 0; double py = 0; double pz = 0;
-                    if (b.meta.getPlanePositionX(serie, bi) != null)
-                        px = b.meta.getPlanePositionX(serie, bi).value().doubleValue();
-                    if (b.meta.getPlanePositionY(serie, bi) != null)
-                        py = b.meta.getPlanePositionY(serie, bi).value().doubleValue();
-                    if (b.meta.getPlanePositionZ(serie, bi) != null)
-                        pz = b.meta.getPlanePositionZ(serie, bi).value().doubleValue();
+                    double px = ReadOmeLength(b.meta.getPlanePositionX(serie, bi), isOmeTiff) ?? 0;
+                    double py = ReadOmeLength(b.meta.getPlanePositionY(serie, bi), isOmeTiff) ?? 0;
+                    double pz = ReadOmeLength(b.meta.getPlanePositionZ(serie, bi), isOmeTiff) ?? 0;
                     pl.Location = new AForge.Point3D(px, py, pz);
                     int cc = 0; int zc = 0; int tc = 0;
                     if (b.meta.getPlaneTheC(serie, bi) != null)
@@ -8719,10 +9222,8 @@ namespace BioLib
                     if (b.meta.getPlaneTheT(serie, bi) != null)
                         tc = b.meta.getPlaneTheT(serie, bi).getNumberValue().intValue();
                     pl.Coordinate = new ZCT(zc, cc, tc);
-                    if (b.meta.getPlaneDeltaT(serie, bi) != null)
-                        pl.Delta = b.meta.getPlaneDeltaT(serie, bi).value().doubleValue();
-                    if (b.meta.getPlaneExposureTime(serie, bi) != null)
-                        pl.Exposure = b.meta.getPlaneExposureTime(serie, bi).value().doubleValue();
+                    pl.Delta = b.meta.getPlaneDeltaT(serie, bi)?.value(ome.units.UNITS.SECOND)?.doubleValue() ?? 0;
+                    pl.Exposure = b.meta.getPlaneExposureTime(serie, bi)?.value(ome.units.UNITS.SECOND)?.doubleValue() ?? 0;
                     b.Buffers[bi].Plane = pl;
                 }
             //Bioformats gives a size of 3 for C when saved in ImageJ as RGB. We need to correct for this as C should be 1 for RGB.
@@ -8756,6 +9257,28 @@ namespace BioLib
             b.Loading = false;
             Recorder.Record($"BioImage.OpenOME(\"{file.Replace("\\", "\\\\").Replace("\"", "\\\"")}\", {serie}, {tab.ToString().ToLowerInvariant()}, {addToImages.ToString().ToLowerInvariant()}, {tile.ToString().ToLowerInvariant()}, {tilex}, {tiley}, {tileSizeX}, {tileSizeY});");
             return b;
+        }
+
+        /// <summary>
+        /// Gets stored metadata for the logical plane at the requested Z, C and T.
+        /// Exposure and elapsed time are reported in seconds. Returns null when no
+        /// metadata is available. Camera Zarr planes are looked up without reading pixels.
+        /// </summary>
+        public Plane GetPlaneMetadata(ZCT coordinate)
+        {
+            if ((uint)coordinate.Z >= (uint)SizeZ || (uint)coordinate.C >= (uint)SizeC ||
+                (uint)coordinate.T >= (uint)SizeT)
+                return null;
+
+            if (cameraZarrMetadata != null)
+                return cameraZarrMetadata.GetPlane(coordinate);
+
+            int index = GetFrameIndex(coordinate.Z, coordinate.C, coordinate.T);
+            if ((uint)index >= (uint)Buffers.Count)
+                return null;
+
+            Plane plane = Buffers[index]?.Plane;
+            return plane != null && plane.Coordinate.Equals(coordinate) ? plane : null;
         }
 
         public int GetFrameIndex(int z, int c, int t)
@@ -9222,17 +9745,41 @@ namespace BioLib
                     PixelFormat fmtEmpty = b.Resolutions.Count > 0
                         ? b.Resolutions[Math.Clamp(pyramidLevel, 0, b.Resolutions.Count - 1)].PixelFormat
                         : AForge.PixelFormat.Format16bppGrayScale;
-                    int elemEmpty = (fmtEmpty == AForge.PixelFormat.Format16bppGrayScale ||
-                                     fmtEmpty == AForge.PixelFormat.Format48bppRgb) ? 2 : 1;
+                    int emptyBytesPerPixel = Bitmap.GetPixelFormatSize(fmtEmpty) / 8;
                     return new Bitmap("", tileSizeX, tileSizeY, fmtEmpty,
-                        new byte[tileSizeY * tileSizeX * elemEmpty], tileCoord, index);
+                        new byte[tileSizeY * tileSizeX * emptyBytesPerPixel], tileCoord, index);
                 }
 
                 // Bug fix: ReadTileAsync parameter order is (x, y, sizeX, sizeY, z, c, t).
                 // Previously T was passed as z and Z as t, which reads the wrong slice on
                 // images with more than one z or t index.
+                var cameraMetadata = b.cameraZarrMetadata;
+                if (cameraMetadata?.SamplesPerChannel == 3)
+                {
+                    var pixelFormat = b.Resolutions[pyramidLevel].PixelFormat;
+                    int sampleBytes = pixelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
+                    byte[] pixels = await ReadZarrRgbTileAsync(activeLevels[pyramidLevel],
+                        tilex, tiley, actualW, actualH, tileCoord, sampleBytes).ConfigureAwait(false);
+                    if (returnRaw)
+                        return CreateAForgeBitmap(actualW, actualH, pixelFormat, pixels, tileCoord, true, true);
+
+                    // Camera Zarr tiles are packed in BGR order. Keep that order when taking
+                    // the high byte of each 16-bit sample for the BGRA renderer.
+                    byte[] display = new byte[checked(actualW * actualH * 4)];
+                    for (int pixel = 0; pixel < display.Length / 4; pixel++)
+                    {
+                        int input = pixel * 3 * sampleBytes + sampleBytes - 1;
+                        int output = pixel * 4;
+                        display[output] = pixels[input];
+                        display[output + 1] = pixels[input + sampleBytes];
+                        display[output + 2] = pixels[input + 2 * sampleBytes];
+                        display[output + 3] = 255;
+                    }
+                    return CreateAForgeBitmap(actualW, actualH, PixelFormat.Format32bppArgb, display, tileCoord, true, true);
+                }
+
                 int channelCount = GetAxisSize(activeLevels[pyramidLevel], "c", 1);
-                if (channelCount == 3)
+                if (cameraMetadata == null && channelCount == 3)
                 {
                     try
                     {
@@ -9459,9 +10006,10 @@ namespace BioLib
                     }
                 }
             }
-            if (vips && b.openSlideImage == null)
+            if (vips && b.openSlideImage == null && b.imRead?.hasFlattenedResolutions() != false)
             {
-                //We can get a tile faster with libvips rather than bioformats.
+                // Native OME-TIFF pyramids need Bio-Formats to select both
+                // the resolution and the requested Z/C/T plane.
                 Bitmap bmp = ExtractRegionFromTiledTiff(b, tilex, tiley, tileSizeX, tileSizeY, level);
                 if (bmp != null)
                 {
@@ -9598,10 +10146,9 @@ namespace BioLib
                     int sy = tileSizeY;
                     if (tiley + tileSizeY > SizeY)
                         sy -= (tiley + tileSizeY) - (SizeY);
-                    //For some reason calling openBytes with 1x1px area causes an exception. 
-                    if (sx <= 1)
-                        return null;
-                    if (sy <= 1)
+                    // Some legacy flattened readers reject requests one pixel wide or high.
+                    int minimumTileExtent = flat ? 2 : 1;
+                    if (sx < minimumTileExtent || sy < minimumTileExtent)
                         return null;
                     byte[] bytesr = b.imRead.openBytes(index, tilex, tiley, sx, sy);
                     var raw = new Bitmap(b.file, sx, sy, PixelFormat, bytesr, new ZCT(), index, null, littleEndian, interleaved);
@@ -9612,6 +10159,12 @@ namespace BioLib
                     // with the wrong pixel layout and apparent magnification.
                     if (returnRaw)
                         return raw;
+
+                    // Bio-Formats supplies RGB samples for TIFF, while AForge's
+                    // 24-bit display conversion expects BGR.
+                    if (PixelFormat == AForge.PixelFormat.Format24bppRgb && imRead.getReader() is OMETiffReader)
+                        raw.SwitchRedBlue();
+
                     if (PixelFormat == AForge.PixelFormat.Format16bppGrayScale &&
                         b.IsZarrSource)
                     {
@@ -9654,12 +10207,17 @@ namespace BioLib
             }
         }
 
-        public async Task<byte[]> GetTileBytesRaw(int index, int level, int tilex, int tiley, int tileSizeX, int tileSizeY, AForge.ZCT? coordinateOverride = null)
+        public Task<byte[]> GetTileBytesRaw(int index, int level, int tilex, int tiley, int tileSizeX, int tileSizeY, AForge.ZCT? coordinateOverride = null) =>
+            GetTileBytesRaw(index, level, tilex, tiley, tileSizeX, tileSizeY, coordinateOverride, CancellationToken.None);
+
+        private async Task<byte[]> GetTileBytesRaw(int index, int level, int tilex, int tiley, int tileSizeX, int tileSizeY,
+            AForge.ZCT? coordinateOverride, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (IsZarrSource)
             {
                 if (zarrReader == null)
-                    zarrReader = await OmeZarrReader.OpenAsync(SourceFile);
+                    zarrReader = await OmeZarrReader.OpenAsync(SourceFile, cancellationToken).ConfigureAwait(false);
 
                 if (multiscale == null)
                 {
@@ -9678,12 +10236,12 @@ namespace BioLib
                     int fieldIndex = Math.Clamp(WellIndex, 0, ZarrWellLevels.Count - 1);
                     activeLevels = ZarrWellLevels[fieldIndex]
                         ?? ZarrWellLevels.FirstOrDefault(l => l != null)
-                        ?? (levels ??= (await multiscale.OpenAllResolutionLevelsAsync()).ToList());
+                        ?? (levels ??= (await multiscale.OpenAllResolutionLevelsAsync(ct: cancellationToken).ConfigureAwait(false)).ToList());
                 }
                 else
                 {
                     if (levels == null)
-                        levels = (await multiscale.OpenAllResolutionLevelsAsync()).ToList();
+                        levels = (await multiscale.OpenAllResolutionLevelsAsync(ct: cancellationToken).ConfigureAwait(false)).ToList();
                     activeLevels = levels;
                 }
 
@@ -9700,17 +10258,30 @@ namespace BioLib
                 int actualW = Math.Max(0, Math.Min(tileSizeX, levelW - tilex));
                 int actualH = Math.Max(0, Math.Min(tileSizeY, levelH - tiley));
                 if (actualW <= 0 || actualH <= 0)
-                    return new byte[tileSizeX * tileSizeY * (Resolutions[Math.Clamp(pyramidLevel, 0, Resolutions.Count - 1)].PixelFormat == AForge.PixelFormat.Format16bppGrayScale ? 2 : 1)];
+                {
+                    var pixelFormat = Resolutions[Math.Clamp(pyramidLevel, 0, Resolutions.Count - 1)].PixelFormat;
+                    int emptyBytesPerPixel = Bitmap.GetPixelFormatSize(pixelFormat) / 8;
+                    return new byte[tileSizeX * tileSizeY * emptyBytesPerPixel];
+                }
 
                 ZCT tileCoord = coordinateOverride ?? Coordinate;
                 if (coordinateOverride == null && index >= 0 && index < Buffers.Count && Buffers[index] != null)
                     tileCoord = Buffers[index].Coordinate;
 
+                if (cameraZarrMetadata?.SamplesPerChannel == 3)
+                {
+                    int sampleBytes = Resolutions[pyramidLevel].PixelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
+                    return await ReadZarrRgbTileAsync(activeLevels[pyramidLevel],
+                        tilex, tiley, actualW, actualH, tileCoord, sampleBytes, cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 var planef = await activeLevels[pyramidLevel].ReadTileAsync(
                     tilex, tiley, actualW, actualH,
                     z: tileCoord.Z,
                     c: tileCoord.C,
-                    t: tileCoord.T).ConfigureAwait(false);
+                    t: tileCoord.T,
+                    ct: cancellationToken).ConfigureAwait(false);
 
                 if (planef == null || planef.Data == null)
                 {
@@ -9753,6 +10324,15 @@ namespace BioLib
                 }
 
                 return planef.Data;
+            }
+
+            // An OME-TIFF preview buffer belongs to the base level. Read from the
+            // selected pyramid level before considering in-memory or flattened sources.
+            if (!useInMemoryBuffersAsSource && isPyramidal && imRead != null && !imRead.hasFlattenedResolutions())
+            {
+                using var pyramidTile = await GetTile(index, level, tilex, tiley, tileSizeX, tileSizeY,
+                    coordinateOverride, true).ConfigureAwait(false);
+                return pyramidTile?.Bytes;
             }
 
             // Processed ImageJ levels are ordinary in-memory BioImages. Read the
@@ -10215,25 +10795,16 @@ namespace BioLib
         public static BioImage[] OpenOMESeries(string file, bool tab, bool addToImages)
         {
             EnsureBioFormatsInitialized();
-            var meta = (IMetadata)((OMEXMLService)new ServiceFactory().getInstance(typeof(OMEXMLService))).createOMEXMLMetadata();
-            if (reader.getCurrentFile() != null)
-                reader.close();
-            reader.setMetadataStore((MetadataStore)meta);
-            file = file.Replace("\\", "/");
+            int count;
             try
             {
-                if (reader.getCurrentFile() != file)
-                {
-                    Status = "Opening OME Image: " + file;
-                    file = file.Replace("\\", "/");
-                    reader.setId(file);
-                }
+                Status = "Opening OME Image: " + file;
+                count = GetSeriesCount(file);
             }
-            catch (Exception e)
+            catch (Exception)
             {
                 return null;
             }
-            int count = reader.getSeriesCount();
             BioImage[] bs = new BioImage[count];
             for (int i = 0; i < count; i++)
             {
@@ -11148,7 +11719,6 @@ namespace BioLib
         private static Stopwatch st = new Stopwatch();
         private static ServiceFactory factory;
         private static OMEXMLService service;
-        private static ImageReader reader;
         private static ImageWriter writer;
         private loci.formats.meta.IMetadata meta;
 
@@ -11161,14 +11731,14 @@ namespace BioLib
         /// @param file the path to the file
         /// 
         /// @return The image description of the tiff file.
-        public static string OpenXML(string file)
+        public static string? OpenXML(string file)
         {
-            if (!file.EndsWith(".tif"))
+            if (!IsTiffPath(file))
                 return null;
-            Tiff image = Tiff.Open(file, "r");
-            FieldValue[] f = image.GetField(TiffTag.IMAGEDESCRIPTION);
+
+            using var image = Tiff.Open(file, "r");
             Recorder.Record($"BioImage.OpenXML(\"{file.Replace("\\", "\\\\").Replace("\"", "\\\"")}\");");
-            return f[0].ToString();
+            return ReadTiffDescription(image);
         }
 
         private static HashSet<string> GetReferencedRoiIds(
@@ -11225,13 +11795,14 @@ namespace BioLib
             OMEXMLService service = (OMEXMLService)factory.getInstance(typeof(OMEXMLService));
             loci.formats.ome.OMEXMLMetadata meta = service.createOMEXMLMetadata();
             // create format reader
-            ImageReader imageReader = new ImageReader();
+            file = file.Replace("\\", "/");
+            var imageReader = new ImageReader();
             imageReader.setMetadataStore(meta);
             imageReader.setOriginalMetadataPopulated(true);
             imageReader.setMetadataFiltered(false);
-            // initialize file
-            file = file.Replace("\\", "/");
+            ConfigureBioFormatsResolutions(imageReader, file);
             imageReader.setId(file);
+            imageReader.setSeries(series);
             int imageCount = imageReader.getImageCount();
             int seriesCount = imageReader.getSeriesCount();
             double physicalSizeX = 0;
@@ -11243,34 +11814,15 @@ namespace BioLib
             int SizeX = imageReader.getSizeX();
             int SizeY = imageReader.getSizeY();
             int SizeZ = imageReader.getSizeY();
+            bool isOmeTiff = imageReader.getReader() is OMETiffReader;
             try
             {
-                bool hasPhysical = false;
-                if (meta.getPixelsPhysicalSizeX(series) != null)
-                {
-                    physicalSizeX = meta.getPixelsPhysicalSizeX(series).value().doubleValue();
-                    hasPhysical = true;
-                }
-                if (meta.getPixelsPhysicalSizeY(series) != null)
-                {
-                    physicalSizeY = meta.getPixelsPhysicalSizeY(series).value().doubleValue();
-                }
-                if (meta.getPixelsPhysicalSizeZ(series) != null)
-                {
-                    physicalSizeZ = meta.getPixelsPhysicalSizeZ(series).value().doubleValue();
-                }
-                else
-                {
-                    physicalSizeZ = 1;
-                }
-                if (meta.getStageLabelX(series) != null)
-                    stageSizeX = meta.getStageLabelX(series).value().doubleValue();
-                if (meta.getStageLabelY(series) != null)
-                    stageSizeY = meta.getStageLabelY(series).value().doubleValue();
-                if (meta.getStageLabelZ(series) != null)
-                    stageSizeZ = meta.getStageLabelZ(series).value().doubleValue();
-                else
-                    stageSizeZ = 1;
+                physicalSizeX = ReadOmeLength(meta.getPixelsPhysicalSizeX(series), isOmeTiff) ?? 0;
+                physicalSizeY = ReadOmeLength(meta.getPixelsPhysicalSizeY(series), isOmeTiff) ?? 0;
+                physicalSizeZ = ReadOmeLength(meta.getPixelsPhysicalSizeZ(series), isOmeTiff) ?? 1;
+                stageSizeX = ReadOmeLength(meta.getStageLabelX(series), isOmeTiff) ?? 0;
+                stageSizeY = ReadOmeLength(meta.getStageLabelY(series), isOmeTiff) ?? 0;
+                stageSizeZ = ReadOmeLength(meta.getStageLabelZ(series), isOmeTiff) ?? (isOmeTiff ? 0 : 1);
             }
             catch (Exception e)
             {
@@ -11335,7 +11887,7 @@ namespace BioLib
                         an.id = meta.getPointID(im, sc);
                         double dx = meta.getPointX(im, sc).doubleValue();
                         double dy = meta.getPointY(im, sc).doubleValue();
-                        an.AddPoint(ToStageSpace(new PointD(dx, dy), physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y));
+                        an.Points = new List<PointD> { ToStageSpace(new PointD(dx, dy), physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y) };
                         an.coord = new ZCT();
                         ome.xml.model.primitives.NonNegativeInteger nz = meta.getPointTheZ(im, sc);
                         if (nz != null)
@@ -11350,7 +11902,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getPointFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getPointFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getPointStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11386,7 +11938,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getLineFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getLineFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getLineStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11422,7 +11974,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getRectangleFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getRectangleFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getRectangleStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11463,7 +12015,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getEllipseFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getEllipseFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getEllipseStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11502,7 +12054,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getPolygonFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getPolygonFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getPolygonStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11539,7 +12091,7 @@ namespace BioLib
                         ome.units.quantity.Length fl = meta.getPolylineFontSize(im, sc);
                         if (fl != null)
                             an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                        an.family = meta.getPolylineFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getPolylineStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11569,8 +12121,8 @@ namespace BioLib
 
                         ome.units.quantity.Length fl = meta.getLabelFontSize(im, sc);
                         if (fl != null)
-                            an.fontSize = fl.value().intValue();
-                        an.family = meta.getPointFontFamily(im, sc).name();
+                            an.fontSize = (float)fl.value().floatValue();
+                        an.family = meta.getLabelFontFamily(im, sc)?.name() ?? an.family;
                         ome.xml.model.primitives.Color col = meta.getLabelStrokeColor(im, sc);
                         if (col != null)
                             an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
@@ -11580,29 +12132,40 @@ namespace BioLib
                         ome.xml.model.primitives.Color colf = meta.getLabelFillColor(im, sc);
                         if (colf != null)
                             an.fillColor = Color.FromArgb(colf.getAlpha(), colf.getRed(), colf.getGreen(), colf.getBlue());
-                        PointD p = new PointD(meta.getLabelX(im, sc).doubleValue(), meta.getLabelY(im, sc).doubleValue());
-                        an.AddPoint(ToStageSpace(p, physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y));
+                        var pixel = new PointD(meta.getLabelX(im, sc).doubleValue(), meta.getLabelY(im, sc).doubleValue());
+                        an.Points = [ToStageSpace(pixel, physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y)];
                         an.Text = meta.getLabelText(im, sc);
                     }
                     else
                     if (type == "Mask")
                     {
                         byte[] bts = meta.getMaskBinData(im, sc);
-                        bool end = meta.getMaskBinDataBigEndian(im, sc).booleanValue();
+
                         double h = meta.getMaskHeight(im, sc).doubleValue();
                         double w = meta.getMaskWidth(im, sc).doubleValue();
                         double x = meta.getMaskX(im, sc).doubleValue();
                         double y = meta.getMaskY(im, sc).doubleValue();
-                        var maskDimensions = GetMaskDimensionsForOmeMask(null, bts, w, h);
-                        int maskWidth = maskDimensions.Width;
-                        int maskHeight = maskDimensions.Height;
-                        if (maskWidth <= 0 || maskHeight <= 0)
+                        int maskWidth = 0, maskHeight = 0;
+                        double maskPhysX, maskPhysY;
+                        PointD stageLoc;
+                        if (isOmeTiff && TryUnpackOmeMask(ref bts, w, h, out maskWidth, out maskHeight))
                         {
-                            continue;
+                            var grid = new AnnotationGrid(physicalSizeX > 0 ? physicalSizeX : 1,
+                                physicalSizeY > 0 ? physicalSizeY : 1, volume.Location.X, volume.Location.Y);
+                            var transform = GetOmeMaskTransform(meta.getMaskTransform(im, sc));
+                            stageLoc = grid.ToWorld(transform.ToWorld(new PointD(x, y)));
+                            maskPhysX = grid.X * transform.X;
+                            maskPhysY = grid.Y * transform.Y;
                         }
-                        double maskPhysX = w > 0 ? w / maskWidth : physicalSizeX;
-                        double maskPhysY = h > 0 ? h / maskHeight : physicalSizeY;
-                        PointD stageLoc = ToStageSpace(new PointD(x, y), physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y);
+                        else
+                        {
+                            (maskWidth, maskHeight) = GetMaskDimensionsForOmeMask(null, bts, w, h);
+                            if (maskWidth <= 0 || maskHeight <= 0)
+                                continue;
+                            maskPhysX = w > 0 ? w / maskWidth : physicalSizeX;
+                            maskPhysY = h > 0 ? h / maskHeight : physicalSizeY;
+                            stageLoc = ToStageSpace(new PointD(x, y), physicalSizeX, physicalSizeY, volume.Location.X, volume.Location.Y);
+                        }
                         an = ROI.CreateMask(
                             co,
                             bts,
@@ -11614,6 +12177,9 @@ namespace BioLib
                             preserveDimensions: true);
                         an.Text = meta.getMaskText(im, sc);
                         an.id = meta.getMaskID(im, sc);
+                        an.roiID = roiID;
+                        an.roiName = roiName;
+                        an.shapeIndex = sc;
                         an.UpdateBoundingBox();
                         ome.xml.model.primitives.NonNegativeInteger nz = meta.getMaskTheZ(im, sc);
                         if (nz != null)
@@ -11634,13 +12200,13 @@ namespace BioLib
                             an.family = ff.name();
                         ome.xml.model.primitives.Color col = meta.getMaskStrokeColor(im, sc);
                         if (col != null)
-                            an.strokeColor = Color.FromArgb(col.getAlpha(), col.getRed(), col.getGreen(), col.getBlue());
+                            an.strokeColor = ReadOmeMaskColor(col);
                         ome.units.quantity.Length fw = meta.getMaskStrokeWidth(im, sc);
                         if (fw != null)
                             an.strokeWidth = (float)fw.value().floatValue();
                         ome.xml.model.primitives.Color colf = meta.getMaskFillColor(im, sc);
                         if (colf != null)
-                            an.fillColor = Color.FromArgb(colf.getAlpha(), colf.getRed(), colf.getGreen(), colf.getBlue());
+                            an.fillColor = ReadOmeMaskColor(colf);
                     }
                     Annotations.Add(an);
                 }
@@ -12138,9 +12704,11 @@ namespace BioLib
         }
         public static int GetSeriesCount(string file)
         {
-            ImageReader r = new ImageReader();
+            file = file.Replace("\\", "/");
+            var r = new ImageReader();
             try
             {
+                ConfigureBioFormatsResolutions(r, file);
                 r.setId(file);
                 return r.getSeriesCount();
             }

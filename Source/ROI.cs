@@ -894,7 +894,7 @@ namespace BioLib
             copy.strokeWidth = strokeWidth;
             copy.strokeColor = strokeColor;
             copy.fillColor = fillColor;
-            copy.Points.AddRange(Points);
+            copy.pos = new List<PointD>(Points);
             copy.Selected = Selected;
             copy.shapeIndex = shapeIndex;
             copy.closed = closed;
@@ -932,7 +932,7 @@ namespace BioLib
             copy.strokeWidth = strokeWidth;
             copy.strokeColor = strokeColor;
             copy.fillColor = fillColor;
-            copy.Points.AddRange(Points);
+            copy.pos = new List<PointD>(Points);
             copy.Selected = Selected;
             copy.shapeIndex = shapeIndex;
             copy.closed = closed;
@@ -1081,12 +1081,12 @@ namespace BioLib
         /// @return A new ROI object
         public static ROI CreatePoint(ZCT coord, double x, double y)
         {
-            ROI an = new ROI();
-            an.coord = coord;
-            an.AddPoint(new PointD(x, y));
-            an.type = Type.Point;
-            an.BoundingBox = new RectangleD(x, y, selectBoxSize, selectBoxSize);
-            return an;
+            return new ROI
+            {
+                type = Type.Point,
+                coord = coord,
+                Points = [new PointD(x, y)]
+            };
         }
         /// Create a new ROI object, set its type to Line, add two points to it, and return it
         /// 
