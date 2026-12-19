@@ -11,20 +11,14 @@
     <PackageIcon>banner.jpg</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/BiologyTools/BioLib</RepositoryUrl>
-    <AssemblyVersion>4.4.1</AssemblyVersion>
-    <FileVersion>4.4.1</FileVersion>
-    <PackageVersion>4.4.1</PackageVersion>
+    <AssemblyVersion>4.4.2</AssemblyVersion>
+    <FileVersion>4.4.2</FileVersion>
+    <PackageVersion>4.4.2</PackageVersion>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
     <PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
     <PackageProjectUrl>https://biologytools.github.io/</PackageProjectUrl>
     <PackageTags>Biology; ImageJ; Bio-Formats; OMERO; Image-Stacks; Microscopy; Whole-Slide-Image; QuPath; Napari; </PackageTags>
-    <PackageReleaseNotes>
-		Improve OME-TIFF and Zarr interoperability.
-		- Stream tiled exports with native pyramids and BigTIFF compatibility
-		- Preserve camera metadata, acquisition timing, and pixel calibration
-		- Fix TIFF channel ordering, RGB conversion, and pyramid reads
-		- Correct ROI copying, coordinate transforms, and OME mask encoding
-		- Support cancellation with staged OME-TIFF output
+    <PackageReleaseNotes>Preserve 48-bit RGB color and 16-bit channel values when processing images through ImageJ and OME-Zarr. Correct macOS TIFF scanline byte order, and restore SVS pyramid loading and OpenSlide previews.
 	</PackageReleaseNotes>
     <Authors>Erik Repo</Authors>
     <Platforms>AnyCPU;x64</Platforms>
