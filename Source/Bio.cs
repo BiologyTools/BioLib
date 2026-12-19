@@ -9754,14 +9754,17 @@ namespace BioLib
                 // Previously T was passed as z and Z as t, which reads the wrong slice on
                 // images with more than one z or t index.
                 var cameraMetadata = b.cameraZarrMetadata;
-                if (cameraMetadata?.SamplesPerChannel == 3)
+                PixelFormat levelFormat = b.Resolutions.Count > 0
+                    ? b.Resolutions[Math.Clamp(pyramidLevel, 0, b.Resolutions.Count - 1)].PixelFormat
+                    : PixelFormat.Format16bppGrayScale;
+                // Older RGB Zarr stores can have a packed pixel format without camera metadata.
+                if (cameraMetadata?.SamplesPerChannel == 3 || levelFormat == PixelFormat.Format48bppRgb)
                 {
-                    var pixelFormat = b.Resolutions[pyramidLevel].PixelFormat;
-                    int sampleBytes = pixelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
+                    int sampleBytes = levelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
                     byte[] pixels = await ReadZarrRgbTileAsync(activeLevels[pyramidLevel],
                         tilex, tiley, actualW, actualH, tileCoord, sampleBytes).ConfigureAwait(false);
                     if (returnRaw)
-                        return CreateAForgeBitmap(actualW, actualH, pixelFormat, pixels, tileCoord, true, true);
+                        return CreateAForgeBitmap(actualW, actualH, levelFormat, pixels, tileCoord, true, true);
 
                     // Camera Zarr tiles are packed in BGR order. Keep that order when taking
                     // the high byte of each 16-bit sample for the BGRA renderer.
@@ -10268,9 +10271,12 @@ namespace BioLib
                 if (coordinateOverride == null && index >= 0 && index < Buffers.Count && Buffers[index] != null)
                     tileCoord = Buffers[index].Coordinate;
 
-                if (cameraZarrMetadata?.SamplesPerChannel == 3)
+                PixelFormat levelFormat = Resolutions.Count > 0
+                    ? Resolutions[Math.Clamp(pyramidLevel, 0, Resolutions.Count - 1)].PixelFormat
+                    : PixelFormat.Format16bppGrayScale;
+                if (cameraZarrMetadata?.SamplesPerChannel == 3 || levelFormat == PixelFormat.Format48bppRgb)
                 {
-                    int sampleBytes = Resolutions[pyramidLevel].PixelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
+                    int sampleBytes = levelFormat == PixelFormat.Format48bppRgb ? 2 : 1;
                     return await ReadZarrRgbTileAsync(activeLevels[pyramidLevel],
                         tilex, tiley, actualW, actualH, tileCoord, sampleBytes, cancellationToken: cancellationToken)
                         .ConfigureAwait(false);

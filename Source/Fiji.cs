@@ -34,6 +34,8 @@ namespace BioLib
 {
     public static class Fiji
     {
+        private const string PackedRgbChannelsProperty = "BioLib.PackedRgbChannels";
+
         public static class Macro
         {
             public class Command
@@ -198,6 +200,8 @@ namespace BioLib
                 throw new InvalidOperationException($"The selected image has invalid buffer dimensions ({width}x{height}).");
 
             ImageStack ims = new ImageStack(width, height);
+            int imageJChannels = bm.SizeC;
+            bool packedRgb = bm.Buffers[0].PixelFormat == PixelFormat.Format48bppRgb;
             if (bm.Buffers[0].PixelFormat == AForge.PixelFormat.Format16bppGrayScale)
             {
                 // Populate the stack with 16-bit images
@@ -305,10 +309,11 @@ namespace BioLib
                     }
                 }
             }
-            else if (bm.Buffers[0].PixelFormat == AForge.PixelFormat.Format48bppRgb)
+            else if (packedRgb)
             {
-                bm.To16Bit();
-                // Populate the stack with 16-bit images
+                // ImageJ's packed RGB processor supports eight bits per sample.
+                // Represent our BGR buffers as consecutive 16-bit R, G and B planes.
+                imageJChannels = checked(bm.SizeC * 3);
                 for (int t = 0; t < bm.SizeT; t++)
                 {
                     for (int z = 0; z < bm.SizeZ; z++)
@@ -316,15 +321,31 @@ namespace BioLib
                         for (int c = 0; c < bm.SizeC; c++)
                         {
                             AForge.Bitmap buffer = GetImagePlusBuffer(bm, z, c, t, width, height);
-                            short[] pixels = Copy16BitPixels(buffer, width, height);
-                            ImageProcessor ip = new ShortProcessor(width, height, pixels, java.awt.image.ColorModel.getRGBdefault());
-                            ims.addSlice("Z" + z + "C" + c + "T" + t, ip);
+                            for (int sample = 0; sample < 3; sample++)
+                            {
+                                short[] pixels = Copy16BitPixels(buffer, width, height, 6, (2 - sample) * 2);
+                                char component = "RGB"[sample];
+                                ims.addSlice($"Z{z}C{c}T{t}-{component}", new ShortProcessor(width, height, pixels, null));
+                            }
                         }
                     }
                 }
             }
             ImagePlus imp = new ImagePlus(bm.ID, ims);
-            imp.setDimensions(bm.SizeC, bm.SizeZ, bm.SizeT);
+            imp.setDimensions(imageJChannels, bm.SizeZ, bm.SizeT);
+            if (packedRgb)
+            {
+                imp.setOpenAsHyperStack(true);
+                if (imageJChannels <= CompositeImage.MAX_CHANNELS)
+                {
+                    var composite = new CompositeImage(imp, CompositeImage.COMPOSITE);
+                    java.awt.Color[] colors = [java.awt.Color.red, java.awt.Color.green, java.awt.Color.blue];
+                    for (int c = 0; c < imageJChannels; c++)
+                        composite.setChannelLut(FijiNet::ij.process.LUT.createLutFromColor(colors[c % 3]), c + 1);
+                    imp = composite;
+                }
+                imp.setProperty(PackedRgbChannelsProperty, imageJChannels.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
             return imp;
         }
 
@@ -354,7 +375,8 @@ namespace BioLib
             return pixels;
         }
 
-        private static short[] Copy16BitPixels(AForge.Bitmap buffer, int width, int height)
+        private static short[] Copy16BitPixels(AForge.Bitmap buffer, int width, int height,
+            int bytesPerPixel = 2, int sampleOffset = 0)
         {
             short[] pixels = new short[checked(width * height)];
             bool sourceLittleEndian = buffer.LittleEndian;
@@ -364,7 +386,7 @@ namespace BioLib
                 int targetRow = y * width;
                 for (int x = 0; x < width; x++)
                 {
-                    int source = sourceRow + (x * 2);
+                    int source = sourceRow + (x * bytesPerPixel) + sampleOffset;
                     ushort value = sourceLittleEndian
                         ? (ushort)(buffer.Bytes[source] | (buffer.Bytes[source + 1] << 8))
                         : (ushort)((buffer.Bytes[source] << 8) | buffer.Bytes[source + 1]);
@@ -372,6 +394,28 @@ namespace BioLib
                 }
             }
             return pixels;
+        }
+
+        private static int GetPackedRgbChannels(ImagePlus image) =>
+            int.TryParse(image?.getProperty(PackedRgbChannelsProperty) as string, out int channels) ? channels : 0;
+
+        private static void CopyPackedRgbPixels(ImageStack stack, int firstChannel, AForge.Bitmap buffer)
+        {
+            short[] red = (short[])stack.getPixels(firstChannel + 1);
+            short[] green = (short[])stack.getPixels(firstChannel + 2);
+            short[] blue = (short[])stack.getPixels(firstChannel + 3);
+            for (int y = 0; y < buffer.Height; y++)
+            {
+                Span<short> row = MemoryMarshal.Cast<byte, short>(buffer.Bytes.AsSpan(y * buffer.Stride, buffer.Width * 6));
+                int source = y * buffer.Width;
+                for (int x = 0; x < buffer.Width; x++)
+                {
+                    int target = x * 3;
+                    row[target] = blue[source + x];
+                    row[target + 1] = green[source + x];
+                    row[target + 2] = red[source + x];
+                }
+            }
         }
         private static int GetHyperStackSliceIndex(ImagePlus pl, int z, int c, int t)
         {
@@ -399,7 +443,11 @@ namespace BioLib
         /// <param name="maxt"></param>
         /// <param name="location"></param>
         /// <returns>The BioImage represented by the ImagePlus object.</returns>
-        public static BioImage GetBioImage(ImagePlus pl, VolumeD vol, double PhysicalX, double PhysicalY, double PhysicalZ)
+        public static BioImage GetBioImage(ImagePlus pl, VolumeD vol, double PhysicalX, double PhysicalY, double PhysicalZ) =>
+            GetBioImage(pl, vol, PhysicalX, PhysicalY, PhysicalZ, GetPackedRgbChannels(pl));
+
+        private static BioImage GetBioImage(ImagePlus pl, VolumeD vol, double PhysicalX, double PhysicalY, double PhysicalZ,
+            int packedRgbChannels)
         {
             if (pl == null)
                 throw new ArgumentNullException(nameof(pl));
@@ -417,17 +465,28 @@ namespace BioLib
             NormalizeImageJDimensions(stackSize, ref slices, ref chs, ref frs);
             int rgb = (int)(pl.getBytesPerPixel() * 8);
             bool isrgb = isRGB(pl);
+            bool packedRgb = packedRgbChannels > 0 && packedRgbChannels % 3 == 0 && b == 16 &&
+                chs == packedRgbChannels && pl.getNChannels() == packedRgbChannels;
+            int outputChannels = packedRgb ? chs / 3 : chs;
             bm.StackOrder = BioImage.Order.ZCT;
-            bm.UpdateCoords(slices, chs, frs, BioImage.Order.ZCT);
-            AForge.Bitmap[] outputBuffers = new AForge.Bitmap[Math.Max(1, slices * chs * frs)];
+            bm.UpdateCoords(slices, outputChannels, frs, BioImage.Order.ZCT);
+            AForge.Bitmap[] outputBuffers = new AForge.Bitmap[checked(slices * outputChannels * frs)];
             for (int t = 0; t < frs; t++)
             {
                 for (int z = 0; z < slices; z++)
                 {
-                    for (int c = 0; c < chs; c++)
+                    for (int c = 0; c < outputChannels; c++)
                     {
                         AForge.Bitmap bmp;
-                        if (!isrgb)
+                        if (packedRgb)
+                        {
+                            bmp = new AForge.Bitmap(st.getWidth(), st.getHeight(), PixelFormat.Format48bppRgb)
+                            {
+                                Coordinate = new ZCT(z, c, t),
+                                LittleEndian = BitConverter.IsLittleEndian
+                            };
+                        }
+                        else if (!isrgb)
                         {
                             if (rgb > 8)
                             {
@@ -446,11 +505,15 @@ namespace BioLib
                         // ImageJ stores hyperstacks with channels varying fastest.
                         // Calculate against the normalized dimensions instead of
                         // trusting a stale ImagePlus dimension table.
-                        int stackIndex = c + (chs * (z + (slices * t)));
+                        int stackIndex = (packedRgb ? c * 3 : c) + (chs * (z + (slices * t)));
                         if (stackIndex < 0 || stackIndex >= stackSize)
                             throw new InvalidOperationException($"ImageJ stack index {stackIndex} is outside the {stackSize}-plane result stack.");
                         outputBuffers[ind] = bmp;
-                        if (!isrgb)
+                        if (packedRgb)
+                        {
+                            CopyPackedRgbPixels(st, stackIndex, bmp);
+                        }
+                        else if (!isrgb)
                         {
                             for (int y = 0; y < pl.getHeight(); y++)
                             {
@@ -489,9 +552,11 @@ namespace BioLib
                 }
             }
             bm.Buffers.AddRange(outputBuffers.Where(buf => buf != null));
-            for (int t = 0; t < chs; t++)
+            for (int t = 0; t < outputChannels; t++)
             {
-                if (isrgb)
+                if (packedRgb)
+                    bm.Channels.Add(new AForge.Channel(t, 16, 3));
+                else if (isrgb)
                     bm.Channels.Add(new AForge.Channel(t, rgb, 3));
                 else
                     bm.Channels.Add(new AForge.Channel(t, rgb, 1));
@@ -510,6 +575,8 @@ namespace BioLib
                     bm.rgbChannels[2] = 2;
                 }
             }
+            if (packedRgb)
+                Array.Fill(bm.rgbChannels, 0);
             bm.Resolutions.Add(new Resolution(pl.getWidth(), pl.getHeight(), bm.Buffers[0].PixelFormat, PhysicalX, PhysicalY, PhysicalZ, vol.Location.X, vol.Location.Y, vol.Location.X));
             bm.Volume = vol;
             bm.littleEndian = BitConverter.IsLittleEndian;
@@ -1139,7 +1206,8 @@ namespace BioLib
                 result = WindowManager.getCurrentImage() ?? ip;
                 if (useHeadlessMacRuntime && macroResult == "[aborted]")
                     throw new InvalidOperationException("ImageJ aborted while running the macro in headless mode.");
-                BioImage b = GetBioImage(result, bioImage.Volume, bioImage.PhysicalSizeX, bioImage.PhysicalSizeY, bioImage.PhysicalSizeZ);
+                BioImage b = GetBioImage(result, bioImage.Volume, bioImage.PhysicalSizeX, bioImage.PhysicalSizeY, bioImage.PhysicalSizeZ,
+                    GetPackedRgbChannels(ip));
                 string s = registerWithImages ? Images.GetImageName(b.Filename) : b.Filename;
                 if (registerWithImages)
                     Images.AddImage(b);

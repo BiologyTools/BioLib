@@ -1010,7 +1010,8 @@ namespace BioLib
                         try
                         {
                             tileInput.Buffers.Clear();
-                            tileInput.UpdateCoords(source.SizeZ, source.SizeC, source.SizeT);
+                            tileInput.StackOrder = BioImage.Order.ZCT;
+                            tileInput.UpdateCoords(source.SizeZ, source.SizeC, source.SizeT, BioImage.Order.ZCT);
                             tileInput.Resolutions.Clear();
                             // Pyramidal sources do not normally populate BioImage.Buffers;
                             // resolution metadata is the authoritative input format.
@@ -1124,6 +1125,8 @@ namespace BioLib
                 }
             }
 
+            if (sourceFormat == PixelFormat.Format48bppRgb)
+                await Zarr.WritePackedRgbChannelLayoutAsync(tempLevelZarr, source).ConfigureAwait(false);
             BioImage result = await BioImage.OpenFileAsync(tempLevelZarr, 0, false, false).ConfigureAwait(false);
             if (result == null)
                 return null;

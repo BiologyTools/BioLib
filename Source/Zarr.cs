@@ -403,6 +403,8 @@ namespace BioLib
             try
             {
                 await CorrectPyramidLevelScalesAsync(outputDir, baseDescriptor, levelDescriptors).ConfigureAwait(false);
+                if (sourcePixelFormat == PixelFormat.Format48bppRgb)
+                    await WritePackedRgbChannelLayoutAsync(outputDir, root).ConfigureAwait(false);
 
                 long totalPlanes = Math.Max(1L, (long)levelDescriptors.Count * root.SizeT * root.SizeZ * exportChannelCount);
                 long writtenPlanes = 0;
@@ -432,7 +434,7 @@ namespace BioLib
                                     for (int packedChannel = 0; packedChannel < packedChannels; packedChannel++)
                                     {
                                         int outputC = (logicalC * packedChannels) + packedChannel;
-                                        if (levelImage.IsZarrSource)
+                                        if (levelImage.IsZarrSource && levelPixelFormat != PixelFormat.Format48bppRgb)
                                         {
                                             // RGB OME-Zarr data is already planar. Read the
                                             // matching scalar C plane directly instead of
@@ -499,6 +501,29 @@ namespace BioLib
 
             Recorder.Record($"Zarr.SavePyramidalZarr(new BioImage[] {{ {string.Join(", ", levels.Select(level => level.ToString()))} }}, \"{outputDir}\");");
             BioImage.Progress = 100;
+        }
+
+        internal static async Task WritePackedRgbChannelLayoutAsync(string outputDir, BioImage image)
+        {
+            string path = Path.Combine(outputDir, "zarr.json");
+            JsonNode metadata = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false));
+            if (metadata?["attributes"] is not JsonObject attributes)
+                throw new InvalidDataException("OME-Zarr metadata does not contain image attributes.");
+
+            var names = new JsonArray();
+            for (int c = 0; c < image.SizeC; c++)
+            {
+                string name = c < image.Channels.Count ? image.Channels[c].Name : null;
+                names.Add(string.IsNullOrWhiteSpace(name) ? $"Channel {c + 1}" : name);
+            }
+            if (attributes["bioimager"] is not JsonObject layout)
+            {
+                layout = new JsonObject();
+                attributes["bioimager"] = layout;
+            }
+            layout["samplesPerChannel"] = 3;
+            layout["cameraChannelNames"] = names;
+            await File.WriteAllTextAsync(path, metadata.ToJsonString()).ConfigureAwait(false);
         }
 
         /// <summary>
