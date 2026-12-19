@@ -9113,7 +9113,10 @@ namespace BioLib
             {
                 try
                 {
-                    if (useOpenSlide && reader.hasFlattenedResolutions() &&
+                    // The root SVS pyramid can use OpenSlide on macOS even when Bio-Formats groups its levels.
+                    bool macSvsRoot = OperatingSystem.IsMacOS() && serie == 0 &&
+                        file.EndsWith(".svs", StringComparison.OrdinalIgnoreCase);
+                    if (useOpenSlide && (reader.hasFlattenedResolutions() || macSvsRoot) &&
                         !file.EndsWith("ome.tif", StringComparison.OrdinalIgnoreCase) &&
                         OpenSlideImage.DetectVendor(file) != null)
                     {
