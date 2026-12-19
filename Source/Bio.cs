@@ -4957,11 +4957,12 @@ namespace BioLib
 
         private static void ConfigureBioFormatsResolutions(ImageReader imageReader, string file)
         {
-            string extension = Path.GetExtension(file);
-            if (extension.ToLowerInvariant() is (".tif" or ".tiff" or ".tf2" or ".tf8" or ".btf") &&
-                imageReader.getReader(file) is OMETiffReader)
+            string extension = Path.GetExtension(file).ToLowerInvariant();
+            bool macSvs = OperatingSystem.IsMacOS() && extension == ".svs";
+            if (macSvs ||
+                (extension is (".tif" or ".tiff" or ".tf2" or ".tf8" or ".btf") && imageReader.getReader(file) is OMETiffReader))
             {
-                // Keep TIFF SubIFDs as resolution levels of their parent OME image.
+                // Preserve native pyramid levels under their parent image.
                 imageReader.setFlattenedResolutions(false);
             }
         }
@@ -5786,6 +5787,8 @@ namespace BioLib
                 }
                 else
                 {
+                    // LibTiff decodes scanlines to the host's byte order.
+                    b.littleEndian = BitConverter.IsLittleEndian;
                     for (int p = series * pages; p < (series + 1) * pages; p++)
                     {
                         image.SetDirectory((short)p);
